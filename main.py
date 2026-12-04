@@ -429,9 +429,19 @@ def _load_system_prompt() -> str:
 _CTRL_RE = re.compile(r"<ctrl\d+>", re.IGNORECASE)
 
 def _clean_transcript(text: str) -> str:
+    # Keep the spaces: Gemini sends the transcript in pieces ("Bue", "nos días") and the spaces
+    # inside each piece say where words start. Stripping them and joining with " " broke words.
     text = _CTRL_RE.sub("", text)
-    text = re.sub(r"[\x00-\x08\x0b-\x1f]", "", text)
-    return text.strip()
+    return re.sub(r"[\x00-\x08\x0b-\x1f]", "", text)
+
+
+def _join_transcript(parts) -> str:
+    t = "".join(parts)
+    t = re.sub(r"\s+", " ", t)
+    t = re.sub(r"\s+([,.;:!?»)\]…])", r"\1", t)
+    t = re.sub(r"([¿¡«(\[])\s+", r"\1", t)
+    t = re.sub(r"([,.;:!?])(?=[^\s\d,.;:!?»)\]…\"'])", r"\1 ", t)
+    return t.strip()
 
 TOOL_DECLARATIONS = [
     {
@@ -2501,7 +2511,7 @@ class JarvisLive:
                             self._cut_until = 0.0
                             self._flush_playback()
                             if out_buf:
-                                said = " ".join(out_buf).strip()
+                                said = _join_transcript(out_buf)
                                 self.ui.write_log(f"ZAR: {said} …")
                                 out_buf = []
 
@@ -2520,14 +2530,14 @@ class JarvisLive:
                             if self._turn_done_event:
                                 self._turn_done_event.set()
 
-                            full_in = " ".join(in_buf).strip()
+                            full_in = _join_transcript(in_buf)
                             if full_in:
                                 self.ui.write_log(f"You: {full_in}")
                                 emit_log(f"You: {full_in}")
                                 save_message("user", full_in)
                             in_buf = []
 
-                            full_out = " ".join(out_buf).strip()
+                            full_out = _join_transcript(out_buf)
                             if full_out:
                                 self.ui.write_log(f"ZAR: {full_out}")
                                 emit_log(f"ZAR: {full_out}")
