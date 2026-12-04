@@ -403,9 +403,9 @@ def get_base_dir():
 BASE_DIR        = get_base_dir()
 API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
-LIVE_MODEL          = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+LIVE_MODEL          = "models/gemini-3.8-live"      # Google retired the 2.5 preview voice models (Nov 2026)
 # if Google's service is overloaded (error 1011 «service unavailable») several times in a row, use these for a while
-LIVE_FALLBACKS      = ["models/gemini-2.5-flash-native-audio-preview-09-2025", "models/gemini-live-2.5-flash-preview"]
+LIVE_FALLBACKS      = ["models/gemini-2.5-flash-native-audio-preview-12-2025", "models/gemini-3.1-flash-live-preview"]
 CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000
 RECEIVE_SAMPLE_RATE = 24000
@@ -2619,32 +2619,51 @@ class JarvisLive:
             stream.close()
 
     def _live_model(self) -> str:
-        """Main voice model, or a fallback while Google's main one is failing («service unavailable»)."""
+        """Voice model to use: the main one, unless Google rejected it (retired / unsupported) or it keeps failing."""
+        now = time.monotonic()
+        dead = getattr(self, "_dead_models", {})
         st = getattr(self, "_live_fb", None)
-        if st and time.monotonic() < st["until"]:
+        if st and now < st["until"] and dead.get(st["model"], 0) < now:
             return st["model"]
+        for m in [LIVE_MODEL] + LIVE_FALLBACKS:
+            if dead.get(m, 0) < now:
+                return m
+        self._dead_models = {}
         return LIVE_MODEL
 
     def _note_live_error(self, e):
         subs = getattr(e, "exceptions", None)
         txt = (" ".join(str(x) for x in subs) if subs else str(e)).lower()
-        st = getattr(self, "_live_fb", None)
-        if st and time.monotonic() < st["until"] and any(k in txt for k in ("not found", "404", "not supported", "unsupported", "invalid model")):
-            print(f"[ZAR] {st['model']} no está disponible: vuelvo al modelo principal")
-            self._live_fb = None
-            return
-        if "1011" not in txt and "unavailable" not in txt and "overloaded" not in txt and "1013" not in txt:
-            return
+        cur = self._live_model()
         now = time.monotonic()
+        lite = getattr(self, "_lite_models", set())
+        # A config field this model doesn't accept: retry it once with a minimal setup
+        if cur not in lite and any(k in txt for k in ("invalid argument", "unknown name", "invalid json", "cannot find field",
+                                                       "unsupported field", "is not supported for this model")):
+            lite.add(cur)
+            self._lite_models = lite
+            self._resume_handle = None
+            print(f"[ZAR] {cur} no acepta parte de la configuración: reintento con la configuración básica")
+            return
+        if any(k in txt for k in ("not found", "404", "not supported", "unsupported", "invalid model", "deprecated",
+                                  "no longer", "retired", "1008", "invalid argument", "unknown name", "permission")):
+            self._dead_models = {**getattr(self, "_dead_models", {}), cur: now + 6 * 3600}
+            self._live_fb = None
+            self._resume_handle = None
+            print(f"[ZAR] Google no acepta {cur} ({txt[:160]}): paso a {self._live_model()}")
+            return
+        if not any(k in txt for k in ("1011", "unavailable", "overloaded", "1013")):
+            return
         errs = [t for t in getattr(self, "_live_errs", []) if now - t < 180] + [now]
         self._live_errs = errs
         if len(errs) >= 3:
-            cur = self._live_model()
-            chain = [LIVE_MODEL] + LIVE_FALLBACKS
-            nxt = chain[(chain.index(cur) + 1) % len(chain)] if cur in chain else LIVE_FALLBACKS[0]
-            self._live_fb = {"model": nxt, "until": now + 3600}
+            chain = [m for m in [LIVE_MODEL] + LIVE_FALLBACKS if getattr(self, "_dead_models", {}).get(m, 0) < now]
+            if len(chain) > 1:
+                nxt = chain[(chain.index(cur) + 1) % len(chain)] if cur in chain else chain[0]
+                self._live_fb = {"model": nxt, "until": now + 3600}
+                self._resume_handle = None
+                print(f"[ZAR] Google falla con {cur}: uso {nxt} durante una hora")
             self._live_errs = []
-            print(f"[ZAR] Google falla con {cur}: uso {nxt} durante una hora")
 
     async def run(self):
         client = genai.Client(
@@ -2658,6 +2677,14 @@ class JarvisLive:
                 print("[JARVIS] Connecting..." + (" (reanudando conversación)" if self._resume_handle else ""))
                 self.ui.set_state("THINKING")
                 config = self._build_config()
+                if self._live_model() in getattr(self, "_lite_models", set()):
+                    for f in ("context_window_compression", "realtime_input_config", "session_resumption",
+                              "enable_affective_dialog", "proactivity", "thinking_config"):
+                        try:
+                            setattr(config, f, None)
+                        except Exception:
+                            pass
+                print(f"[ZAR] Modelo de voz: {self._live_model()}")
                 self._connecting_since = time.monotonic()
 
                 async with (

@@ -812,7 +812,7 @@ def file_processor(parameters: dict, player=None, speak=None) -> str:
                 doc.close()
                 prompt = f"Document content:\n{text[:8000]}\n\nUser question: {instruction}\n\nAnswer conversationally in Spanish."
                 response = client.models.generate_content(
-                    model="gemini-2.0-flash",
+                    model="gemini-2.5-flash",
                     contents=prompt
                 )
                 result = response.text.strip()
@@ -828,7 +828,7 @@ def file_processor(parameters: dict, player=None, speak=None) -> str:
                         "png": "image/png", "gif": "image/gif",
                         "webp": "image/webp"}.get(ext, "image/jpeg")
                 response = client.models.generate_content(
-                    model="gemini-2.0-flash",
+                    model="gemini-2.5-flash",
                     contents=[
                         gt.Part.from_bytes(data=base64.b64decode(img_data), mime_type=mime),
                         f"User question: {instruction}\n\nAnswer conversationally in Spanish."
@@ -847,7 +847,7 @@ def file_processor(parameters: dict, player=None, speak=None) -> str:
                 summary = df.to_string(max_rows=50)
                 prompt = f"Data:\n{summary}\n\nUser question: {instruction}\n\nAnswer conversationally in Spanish."
                 response = client.models.generate_content(
-                    model="gemini-2.0-flash",
+                    model="gemini-2.5-flash",
                     contents=prompt
                 )
                 result = response.text.strip()
