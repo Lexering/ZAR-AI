@@ -2399,9 +2399,11 @@ class JarvisLive:
                 self._queue_mic(loop, data)
                 return
 
-            samples = indata[:, 0].astype(np.float32)
+            samples = (raw_in if MIC_AUTO_GAIN else indata)[:, 0].astype(np.float32)
             rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
-            threshold = max(BARGE_IN_MIN_RMS, self._echo_rms * BARGE_IN_ECHO_RATIO)
+            # the first moments of each answer: its own echo isn't learnt yet, be stricter
+            warm = time.monotonic() - getattr(self, "_speak_t0", 0.0) < 0.6
+            threshold = max(BARGE_IN_MIN_RMS * (2.0 if warm else 1.0), self._echo_rms * BARGE_IN_ECHO_RATIO)
 
             if rms > threshold:
                 self._loud_frames += 1
@@ -2577,7 +2579,8 @@ class JarvisLive:
         )
         stream.start()
         # Jitter buffer: at the start of each answer, wait for ~0.3 s of audio before playing
-        prebuffer_bytes = int(RECEIVE_SAMPLE_RATE * 2 * CHANNELS * 0.30)
+        prebuffer_bytes = int(RECEIVE_SAMPLE_RATE * 2 * CHANNELS * 0.40)
+        need_buffer = False
         try:
             while True:
                 try:
@@ -2586,6 +2589,7 @@ class JarvisLive:
                         timeout=0.1
                     )
                 except asyncio.TimeoutError:
+                    need_buffer = True            # audio stopped arriving: buffer again before resuming
                     if self._hud is not None:
                         self._hud.set_level("out", 0.0)
                     if (
@@ -2597,6 +2601,9 @@ class JarvisLive:
                         self._turn_done_event.clear()
                     continue
                 if not self._is_speaking:
+                    self._speak_t0 = time.monotonic()
+                if not self._is_speaking or need_buffer:
+                    need_buffer = False
                     t_end = time.monotonic() + 0.35
                     while len(chunk) < prebuffer_bytes and time.monotonic() < t_end:
                         try:
