@@ -1508,6 +1508,7 @@ class JarvisLive:
         self._standby = False
         self._ring: list[bytes] = []
         self._wake = None
+        self._always, self._always_t = False, 0.0
         if WAKE_WORD:
             try:
                 from actions.wake_word import WakeWord
@@ -1852,6 +1853,7 @@ class JarvisLive:
             # Responde antes: detecta el final de tu frase más rápido
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,   # soft voices too
                     end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
                     prefix_padding_ms=PREFIX_PADDING_MS,
                     silence_duration_ms=SILENCE_MS,
@@ -2363,7 +2365,14 @@ class JarvisLive:
 
             # Palabra de activación: en espera, solo el detector local oye el micro
             wake = self._wake
-            if wake is not None and wake.ready and not wake.failed and not jarvis_speaking:
+            if time.monotonic() - getattr(self, "_always_t", 0) > 5:      # «Siempre escuchando» (Personalizar)
+                self._always_t = time.monotonic()
+                self._always = _desk_cfg().get("listen", "name") == "always"
+            if self._always and self._standby:
+                self._standby = False
+                if self._hud is not None:
+                    self._hud.set_standby(False)
+            if wake is not None and wake.ready and not wake.failed and not jarvis_speaking and not self._always:
                 now_m = time.monotonic()
                 if now_m > self._awake_until:
                     if not self._standby:

@@ -350,6 +350,8 @@ def save_desktop(new: dict) -> dict:
         d["bg"] = bool(new["bg"])
     if "banter" in new:
         d["banter"] = bool(new["banter"])
+    if new.get("listen") in ("name", "always"):
+        d["listen"] = new["listen"]
     if isinstance(new.get("apps"), list):
         apps = []
         for a in new["apps"][:16]:

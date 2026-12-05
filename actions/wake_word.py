@@ -18,8 +18,10 @@ import time
 
 import numpy as np
 
-WAKE_WORDS = ["zar", "oye zar", "hola zar", "ey zar", "hey zar", "sar", "oye sar", "czar", "hola sar", "zas", "zara", "tsar"]
-_WAKE_RE = re.compile(r"\b(zar|sar|tsar|czar|zara|zarr|sarr)\b")
+WAKE_WORDS = ["zar", "oye zar", "hola zar", "ey zar", "hey zar", "sar", "oye sar", "czar", "hola sar", "zas", "zara", "tsar",
+              "sara", "oye sara", "zarra", "zhar", "sard", "zahar"]
+# higher / softer voices are often heard as «sara», «zarra», «sahar»… — all count as the name
+_WAKE_RE = re.compile(r"\b(zar|sar|tsar|czar|zara|zarr|sarr|sara|zarra|sarra|zhar|zahar|sahar|tsara|csar|zard|sard)\b")
 SAMPLE_RATE = 16000
 
 
