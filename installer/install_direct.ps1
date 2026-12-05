@@ -202,6 +202,7 @@ try {
     }
     # uninstaller next to it
     $un = "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"%~dp0app\installer\postinstall.ps1`" -Step stop -App `"%~dp0.`"`r`n" +
+          "schtasks /Delete /TN ZAR /F >nul 2>&1`r`n" +
           "del `"%USERPROFILE%\Desktop\ZAR.lnk`" `"%APPDATA%\Microsoft\Windows\Start Menu\Programs\ZAR.lnk`" 2>nul`r`nrmdir /s /q `"%~dp0python`" `"%~dp0app`"`r`necho ZAR desinstalado.`r`npause`r`n"
     [IO.File]::WriteAllText((Join-Path $App 'Desinstalar ZAR.bat'), $un, [Text.Encoding]::ASCII)
     Status (L '¡Listo!' 'Done!') 100

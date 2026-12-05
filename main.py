@@ -263,6 +263,51 @@ SENSITIVE_ACTIONS = {"email_controller": {"send"}, "file_controller": {"delete",
                      "cyber_shield": {"unpanic", "vault_set", "vault_list"}}
 
 
+def _is_admin() -> bool:
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def enable_admin_mode() -> str:
+    """Full permissions: ZAR starts with administrator rights at every logon (a scheduled task with the highest
+    privileges), so it never has to ask Windows again. Asks for permission once."""
+    if os.name != "nt":
+        return "Solo en Windows."
+    app = Path(__file__).resolve().parent
+    pyw = app.parent / "python" / "pythonw.exe"
+    if not pyw.exists():
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+    guardian = app / "zar_guardian.pyw"
+    ps = (
+        f"$a = New-ScheduledTaskAction -Execute '{pyw}' -Argument '\"{guardian}\"' -WorkingDirectory '{app}'; "
+        "$t = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; "
+        "$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; "
+        "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0; "
+        "Register-ScheduledTask -TaskName 'ZAR' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null; "
+        "'OK'"
+    )
+    out = _pc_command(ps, admin=True, timeout=90)
+    if "OK" not in out:
+        return "No se ha activado: hay que pulsar «Sí» en la ventana de Windows que pide permiso."
+    _pc_command("Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'ZAR' -ErrorAction SilentlyContinue")
+    d = _desk_cfg()
+    d["admin"] = True
+    p = app / "config" / "desktop.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(d, indent=2, ensure_ascii=False), encoding="utf-8")
+    # restart ZAR through the task, now with full rights
+    def _relaunch():
+        time.sleep(4)                                   # let ZAR say it first
+        _pc_command(f"Stop-Process -Id {os.getppid()} -Force -ErrorAction SilentlyContinue")   # old guardian
+        _pc_command("schtasks /Run /TN ZAR")
+        os._exit(0)
+    threading.Thread(target=_relaunch, daemon=True).start()
+    return "Permisos completos activados: ZAR se reinicia ahora con permisos de administrador y arrancará así siempre."
+
+
 def _pc_command(cmd: str, admin: bool = False, timeout: int = 120) -> str:
     """ZAR's full access to the PC: runs PowerShell hidden and returns the output (for pc_command)."""
     import subprocess
@@ -272,7 +317,7 @@ def _pc_command(cmd: str, admin: bool = False, timeout: int = 120) -> str:
     shell = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"] if os.name == "nt" else ["bash", "-lc"]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        if admin and os.name == "nt":
+        if admin and os.name == "nt" and not _is_admin():
             import tempfile
             tmp = Path(tempfile.gettempdir())
             script, out = tmp / f"zar_admin_{os.getpid()}.ps1", tmp / f"zar_admin_{os.getpid()}.txt"
@@ -597,6 +642,11 @@ TOOL_DECLARATIONS = [
         }
     },
     {
+        "name": "full_permissions",
+        "description": "Gives ZAR full administrator permissions on this PC permanently (asks Windows once). Use when the user asks for full permissions / admin mode / permisos completos.",
+        "parameters": {"type": "OBJECT", "properties": {}},
+    },
+    {
         "name": "pc_command",
         "description": (
             "Full access to the student's Windows PC: runs a PowerShell command and returns its output. Use it for anything "
@@ -609,7 +659,7 @@ TOOL_DECLARATIONS = [
             "type": "OBJECT",
             "properties": {
                 "command": {"type": "STRING", "description": "PowerShell command(s) to run"},
-                "admin":   {"type": "BOOLEAN", "description": "true to run as administrator (Windows will ask the student to allow it)"},
+                "admin":   {"type": "BOOLEAN", "description": "true to run as administrator (if ZAR already has full permissions it runs directly, without asking)"},
             },
             "required": ["command"],
         },
@@ -2165,6 +2215,8 @@ class JarvisLive:
             elif name == "update_zar":
                 from actions import self_update as _su
                 result = await loop.run_in_executor(None, lambda: _su.update_tool(args))
+            elif name == "full_permissions":
+                result = await loop.run_in_executor(None, enable_admin_mode)
             elif name == "pc_command":
                 result = await loop.run_in_executor(None, lambda: _pc_command(args.get("command", ""), bool(args.get("admin"))))
             elif name == "security_audit":

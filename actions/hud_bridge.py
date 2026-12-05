@@ -352,6 +352,12 @@ def save_desktop(new: dict) -> dict:
         d["banter"] = bool(new["banter"])
     if new.get("listen") in ("name", "always"):
         d["listen"] = new["listen"]
+    if new.get("admin") is True:
+        import sys as _s
+        m = _s.modules.get("__main__")
+        fn = getattr(m, "enable_admin_mode", None)
+        if fn:
+            threading.Thread(target=fn, daemon=True).start()
     if isinstance(new.get("apps"), list):
         apps = []
         for a in new["apps"][:16]:
