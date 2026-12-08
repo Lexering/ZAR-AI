@@ -437,6 +437,12 @@ try:
 except Exception as _e:
     print(f"[ZAR] Boards disabled: {_e}")
     boards_mod = None
+try:
+    from actions import study as study_mod
+    _OFFICE_TOOLS.append(study_mod.STUDY_DECLARATION)
+except Exception as _e:
+    print(f"[ZAR] Study tools disabled: {_e}")
+    study_mod = None
 
 
 def get_base_dir():
@@ -1494,8 +1500,14 @@ def _zar_rules() -> str:
         "your cheeky style and use it with them.\n\n"
         "LANGUAGE: always answer in the language the user speaks to you (Spanish or English). If they mix, "
         "use the one of their last sentence.\n\n"
-        "STUDY TOOLS: for explaining a topic, quizzes, flashcards, notes from PDFs/slides/videos/audio, study plans, "
-        "exams, Pomodoro and essays/citations use the study tools (study_*) when they exist.\n\n"
+        "STUDY (very important): when the user says what they are studying (subject/topic/course/exam date), call "
+        "study action=set_topic. When they mention their notes, temario, PDF, slides or photos of notes, call study "
+        "action=add_material with the file name. For ANY exam, test, quiz, questions, study plan, summary or flashcards about "
+        "what they study ALWAYS use study (exam / quiz / plan / summary / flashcards) — NEVER invent questions yourself: yours "
+        "end up too basic or off-topic. If they want you to ask questions out loud, call study action=oral_quiz and ask the "
+        "returned questions ONE AT A TIME, wait, correct each answer against the key (accept other wording), explain briefly, "
+        "keep score and finish with the grade and what to review. If you don't know the topic yet, ask which subject, topic "
+        "and course first. Generating takes ~20-60 s: say you're preparing it.\n\n"
         "FREE AGENTS: if the user mentions agents, the team, a programmer, researcher, translator, writer, analyst "
         "or summariser, or asks another AI, call agente (modo=equipo for the team). If they say an agent answer was "
         "good/bad or correct it, call valorar_respuesta; to teach a rule call ensenar_regla; ver_aprendizaje shows it.\n\n"
@@ -2066,6 +2078,10 @@ class JarvisLive:
             elif name == "summarize_document":
                 r = await loop.run_in_executor(None, lambda: summarize_document(parameters=args, player=self.ui, speak=self.speak))
                 result = r or "Done."
+            elif name == "study" and study_mod:
+                if args.get("action") == "add_material" and not args.get("file") and self.ui.current_file:
+                    args["file"] = str(self.ui.current_file)
+                result = await loop.run_in_executor(None, lambda: study_mod.study_tool(args, player=self.ui, speak=self.speak))
             elif name == "analyze_document":
                 from actions.documents import analyze_document_tool
                 if not args.get("file") and self.ui.current_file:

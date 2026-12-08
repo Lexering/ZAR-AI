@@ -1,0 +1,427 @@
+"""
+ZAR · estudio profesional: planes de estudio, resúmenes, tests, exámenes de simulacro, tarjetas y preguntas orales
+sobre EL TEMA QUE ESTÁS ESTUDIANDO y basados en TUS APUNTES (PDF, Word, PowerPoint, fotos…).
+
+- set_topic:     asignatura, tema, nivel (ESO, Bachillerato, FP, universidad…), fecha del examen
+- add_material:  añade apuntes/temario (busca el archivo por su nombre, en Descargas, Documentos, Mis archivos…)
+- plan:          plan de estudio día a día hasta el examen (técnicas: recuerdo activo, repaso espaciado, simulacros)
+- summary:       resumen profesional (conceptos, definiciones, ejemplos, fórmulas, errores típicos, repaso rápido)
+- quiz:          test interactivo (se abre en Edge, corrige solo y explica cada respuesta)
+- exam:          examen de simulacro imprimible como uno real, con solucionario y criterios de corrección
+- flashcards:    tarjetas para repasar (también exporta a Anki)
+- oral_quiz:     banco de preguntas para que ZAR te las haga en voz alta y te corrija
+Todo se guarda en Documentos\\ZAR\\Estudio\\<tema>.
+"""
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import subprocess
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from actions import documents
+
+STUDY_MODELS = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-flash-latest"]
+STATE_FILE = documents._base_dir() / "memory" / "study.json"
+
+
+# ───────────────────────── state ─────────────────────────
+def _state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {"current": "", "topics": {}}
+
+
+def _save(st: dict):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(st, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _topic(st: dict, name: str = "") -> dict | None:
+    key = (name or st.get("current") or "").strip()
+    if not key:
+        return None
+    for k, v in st["topics"].items():
+        if documents._norm(k) == documents._norm(key):
+            return v
+    return None
+
+
+def _folder(t: dict) -> Path:
+    d = documents.output_dir() / "Estudio" / documents.safe_name(t["name"], "tema")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _describe(t: dict) -> str:
+    bits = [f"Tema: {t['name']}"]
+    if t.get("subject"):
+        bits.append(f"Asignatura: {t['subject']}")
+    if t.get("level"):
+        bits.append(f"Nivel: {t['level']}")
+    if t.get("exam_date"):
+        bits.append(f"Examen: {t['exam_date']}")
+    if t.get("notes"):
+        bits.append(f"Indicaciones del alumno: {t['notes']}")
+    return " · ".join(bits)
+
+
+# ───────────────────────── Gemini ─────────────────────────
+def _generate(t: dict, task: str) -> dict:
+    """Asks Gemini with the student's own materials attached (PDFs and images directly, the rest as text)."""
+    from google.genai import types
+    client = documents._gemini()
+    parts = []
+    for m in t.get("materials", [])[:12]:
+        p = Path(m)
+        if not p.exists():
+            continue
+        try:
+            part = documents._file_part(p, client)
+            parts.append(part if not isinstance(part, str) else part[:400_000])
+        except Exception as e:
+            print(f"[ZAR] Estudio: no pude leer {p.name}: {e}")
+    has_mat = bool(parts)
+    lang = t.get("lang") or "español"
+    head = (f"Eres un/a profesor/a experto/a y examinador/a oficial de «{t.get('subject') or t['name']}» "
+            f"{'para el nivel ' + t['level'] if t.get('level') else ''}. {_describe(t)}.\n"
+            + ("BASA TODO EXCLUSIVAMENTE EN EL MATERIAL ADJUNTO (son los apuntes y el temario del alumno): cubre todos sus "
+               "apartados de forma proporcional, usa su terminología y no metas contenidos que no estén en él. "
+               if has_mat else
+               "No hay apuntes adjuntos: usa el temario oficial habitual de ese nivel para ese tema, con rigor académico y "
+               "sin salirte del tema. ")
+            + f"Escribe en {lang}. Nada de contenido superficial ni de relleno: calidad de profesor de verdad.\n\n")
+    contents = parts + [head + task]
+    cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4)
+    last = None
+    for model in STUDY_MODELS:
+        try:
+            r = client.models.generate_content(model=model, contents=contents, config=cfg)
+            return documents._parse_json(r.text or "{}")
+        except Exception as e:
+            last = e
+            print(f"[ZAR] Estudio: {model} no pudo ({str(e)[:120]})")
+    raise RuntimeError(f"Gemini no respondió: {last}")
+
+
+# ───────────────────────── HTML ─────────────────────────
+CSS = """
+:root{--ink:#1d1a24;--soft:#5d5868;--line:#e6e1ea;--acc:#8a3b63;--acc2:#f6eef3;--ok:#2f7d4f;--bad:#b3261e;--bg:#faf8fb}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 "Segoe UI",system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:36px 22px 80px}h1{font:600 32px/1.2 Georgia,serif;margin:0 0 6px}
+.meta{color:var(--soft);font-size:14px;margin-bottom:22px}h2{font:600 22px Georgia,serif;margin:30px 0 10px;color:var(--acc);border-bottom:2px solid var(--acc2);padding-bottom:4px}
+h3{font-size:17px;margin:18px 0 6px}.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin:12px 0}
+.tag{display:inline-block;font-size:12px;padding:2px 9px;border-radius:99px;background:var(--acc2);color:var(--acc);margin-right:6px}
+table{width:100%;border-collapse:collapse;margin:10px 0}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--soft)}.box{background:var(--acc2);border-radius:12px;padding:12px 16px;margin:12px 0}
+.term{font-weight:600}.btn{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:10px 16px;font:inherit;cursor:pointer;margin:4px 6px 4px 0}
+.btn.sec{background:#fff;color:var(--acc);border:1px solid var(--acc)}.opt{display:block;border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:6px 0;cursor:pointer;background:#fff}
+.opt:hover{border-color:var(--acc)}.opt.ok{border-color:var(--ok);background:#eef7f1}.opt.bad{border-color:var(--bad);background:#fbefee}
+.exp{display:none;margin-top:10px;padding:10px 12px;border-left:3px solid var(--acc);background:#fcf9fb}.show .exp{display:block}
+textarea{width:100%;min-height:80px;border:1px solid var(--line);border-radius:10px;padding:10px;font:inherit}
+.score{position:sticky;top:0;background:var(--bg);padding:10px 0;z-index:2;font-weight:600}
+.fc{perspective:900px;height:200px;margin:12px 0;cursor:pointer}.fc .in{position:relative;width:100%;height:100%;transition:transform .5s;transform-style:preserve-3d}
+.fc.flip .in{transform:rotateY(180deg)}.fc .f,.fc .b{position:absolute;inset:0;backface-visibility:hidden;border-radius:16px;display:grid;place-items:center;padding:20px;text-align:center;border:1px solid var(--line);background:#fff;font-size:18px}
+.fc .b{transform:rotateY(180deg);background:var(--acc2)}.noprint{}@media print{.noprint{display:none}.key{page-break-before:always}body{background:#fff}.card{break-inside:avoid}}
+"""
+
+
+def _e(x) -> str:
+    return html.escape(str(x or ""))
+
+
+def _page(title: str, meta: str, body: str, script: str = "") -> str:
+    return (f"<!doctype html><html lang='es'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{_e(title)}</title><style>{CSS}</style></head><body><main><h1>{_e(title)}</h1><div class='meta'>{_e(meta)}</div>"
+            f"<div class='noprint' style='margin-bottom:10px'><button class='btn sec' onclick='print()'>Imprimir / guardar PDF</button></div>"
+            f"{body}</main>{('<script>' + script + '</script>') if script else ''}</body></html>")
+
+
+def _write(t: dict, kind: str, title: str, page: str) -> Path:
+    p = documents.unique_path(_folder(t), f"{kind}_{date.today():%Y-%m-%d}", ".html")
+    p.write_text(page, encoding="utf-8")
+    _open(p)
+    return p
+
+
+def _open(p: Path):
+    try:
+        if os.name == "nt":
+            subprocess.Popen(["cmd", "/c", "start", "", "msedge", str(p)], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            documents.open_file(p)
+    except Exception:
+        documents.open_file(p)
+
+
+def _lis(items) -> str:
+    return "<ul>" + "".join(f"<li>{_e(i)}</li>" for i in items or []) + "</ul>" if items else ""
+
+
+# ───────────────────────── outputs ─────────────────────────
+def make_plan(t: dict, days: int = 0, hours: float = 0, start: str = "") -> str:
+    d0 = date.today()
+    try:
+        exam = date.fromisoformat(t.get("exam_date") or "")
+    except ValueError:
+        exam = None
+    n = days or ((exam - d0).days if exam and exam > d0 else 14)
+    n = max(3, min(n, 90))
+    h = hours or t.get("hours_per_day") or 2
+    task = f"""Crea un PLAN DE ESTUDIO PROFESIONAL de {n} días (del {d0.isoformat()} {'al examen del ' + exam.isoformat() if exam else 'en adelante'}), {h} h al día.
+Hazlo como lo haría un buen profesor/coach de estudio:
+1. Divide el temario en unidades/apartados reales del tema (con su peso aproximado en el examen y dificultad).
+2. Reparte las sesiones día a día con objetivos concretos y medibles, usando recuerdo activo, repaso espaciado (repasar lo visto a los 1, 3 y 7 días),
+   práctica de ejercicios/preguntas tipo examen, y al menos 2 simulacros completos al final; deja 1 día de colchón si hay más de 7 días.
+3. Cada sesión: tareas concretas (qué leer, qué esquema hacer, qué ejercicios, qué preguntarse), técnica y cómo saber que está dominado.
+Devuelve SOLO JSON:
+{{"title":"Plan de estudio: ...","overview":"2-3 frases","objectives":["..."],
+ "syllabus":[{{"unit":"...","subtopics":["..."],"weight":"%","difficulty":"baja|media|alta"}}],
+ "sessions":[{{"day":1,"date":"YYYY-MM-DD","minutes":120,"focus":"...","tasks":["..."],"technique":"...","check":"cómo comprobar que lo dominas"}}],
+ "milestones":["..."],"tips":["..."]}}"""
+    j = _generate(t, task)
+    body = f"<div class='box'>{_e(j.get('overview'))}</div>"
+    if j.get("objectives"):
+        body += "<h2>Objetivos</h2>" + _lis(j["objectives"])
+    if j.get("syllabus"):
+        body += "<h2>Temario</h2><table><tr><th>Unidad</th><th>Contenidos</th><th>Peso</th><th>Dificultad</th></tr>" + "".join(
+            f"<tr><td class='term'>{_e(u.get('unit'))}</td><td>{_e(', '.join(u.get('subtopics') or []))}</td><td>{_e(u.get('weight'))}</td><td>{_e(u.get('difficulty'))}</td></tr>"
+            for u in j["syllabus"]) + "</table>"
+    body += "<h2>Sesiones</h2>" + "".join(
+        f"<div class='card'><span class='tag'>Día {_e(s.get('day'))}</span><span class='tag'>{_e(s.get('date'))}</span><span class='tag'>{_e(s.get('minutes'))} min</span>"
+        f"<h3>{_e(s.get('focus'))}</h3>{_lis(s.get('tasks'))}<div><b>Técnica:</b> {_e(s.get('technique'))}</div>"
+        f"<div><b>Lo dominas si:</b> {_e(s.get('check'))}</div></div>" for s in j.get("sessions") or [])
+    if j.get("milestones"):
+        body += "<h2>Hitos</h2>" + _lis(j["milestones"])
+    if j.get("tips"):
+        body += "<h2>Consejos</h2>" + _lis(j["tips"])
+    p = _write(t, "plan", j.get("title") or "Plan de estudio", _page(j.get("title") or "Plan de estudio", _describe(t), body))
+    t.setdefault("outputs", []).append(str(p))
+    first = (j.get("sessions") or [{}])[0]
+    return (f"Plan de {len(j.get('sessions') or [])} sesiones creado y abierto en Edge ({p.name}). "
+            f"Hoy toca: {first.get('focus', '')}.")
+
+
+def make_summary(t: dict, focus: str = "", length: str = "completo") -> str:
+    task = f"""Haz un RESUMEN PROFESIONAL del tema ({length}{', centrado en: ' + focus if focus else ''}), como los apuntes perfectos de un/a buen/a profesor/a:
+estructurado por apartados del temario, con las ideas clave explicadas (no solo nombradas), definiciones exactas, ejemplos, fórmulas/fechas/autores si los hay,
+relaciones entre conceptos, errores típicos de examen y un repaso de 10 puntos para el último día.
+Devuelve SOLO JSON:
+{{"title":"Resumen: ...","intro":"...","sections":[{{"heading":"...","explanation":"párrafo(s) claros","points":["..."],
+ "key_terms":[{{"term":"...","definition":"..."}}],"examples":["..."]}}],"formulas":["..."],"connections":["..."],
+ "common_mistakes":["..."],"quick_review":["..."],"exam_tips":["..."],"spoken":"resumen de 3 frases para decirlo en voz alta"}}"""
+    j = _generate(t, task)
+    body = f"<div class='box'>{_e(j.get('intro'))}</div>"
+    for s in j.get("sections") or []:
+        body += f"<h2>{_e(s.get('heading'))}</h2><p>{_e(s.get('explanation')).replace(chr(10), '<br>')}</p>" + _lis(s.get("points"))
+        if s.get("key_terms"):
+            body += "<table>" + "".join(f"<tr><td class='term'>{_e(k.get('term'))}</td><td>{_e(k.get('definition'))}</td></tr>" for k in s["key_terms"]) + "</table>"
+        if s.get("examples"):
+            body += "<div class='box'><b>Ejemplos</b>" + _lis(s["examples"]) + "</div>"
+    for key, title in (("formulas", "Fórmulas y datos clave"), ("connections", "Relaciones entre conceptos"),
+                       ("common_mistakes", "Errores típicos"), ("quick_review", "Repaso rápido (último día)"), ("exam_tips", "Consejos para el examen")):
+        if j.get(key):
+            body += f"<h2>{title}</h2>" + _lis(j[key])
+    p = _write(t, "resumen", j.get("title") or "Resumen", _page(j.get("title") or "Resumen", _describe(t), body))
+    return f"Resumen abierto en Edge ({p.name}). {j.get('spoken', '')}"
+
+
+QUESTION_RULES = """Reglas de calidad de las preguntas (obligatorias):
+- TODAS sobre el tema y su temario; repartidas entre todos los apartados (indica el apartado en "topic").
+- Nivel real de examen de {level}: nada de preguntas obvias. Mezcla niveles de Bloom: como mucho un 25 % de «recordar»;
+  el resto «comprender», «aplicar», «analizar» y «evaluar» (casos prácticos, ejercicios, comparar, justificar, detectar errores).
+- Dificultad pedida: {difficulty}.
+- En test: 4 opciones, una sola correcta, distractores plausibles basados en errores típicos (nada de «todas las anteriores»), opciones de longitud parecida.
+- Cada pregunta con la respuesta correcta y una explicación breve de POR QUÉ (y por qué fallan las otras opciones en test).
+- En preguntas abiertas: respuesta modelo y criterios de corrección con puntos."""
+
+
+def _questions(t: dict, n: int, types_: str, difficulty: str, purpose: str) -> list:
+    task = (f"Crea {n} preguntas para {purpose}. Tipos: {types_}.\n"
+            + QUESTION_RULES.format(level=t.get("level") or "su curso", difficulty=difficulty) +
+            """\nDevuelve SOLO JSON:
+{"title":"...","questions":[{"type":"mcq|tf|short|long|problem","topic":"apartado","bloom":"recordar|comprender|aplicar|analizar|evaluar",
+ "difficulty":1,"question":"...","options":["A","B","C","D"],"answer":"texto exacto de la opción correcta o respuesta modelo",
+ "explanation":"...","points":1,"rubric":["criterio (puntos)"]}]}""")
+    j = _generate(t, task)
+    qs = [q for q in (j.get("questions") or []) if q.get("question")]
+    return qs, j.get("title")
+
+
+def make_quiz(t: dict, n: int = 15, difficulty: str = "media-alta", types_: str = "") -> str:
+    qs, title = _questions(t, n, types_ or "mayoría de test (mcq) con alguna de verdadero/falso (tf) y 3-4 de respuesta corta (short)",
+                           difficulty, "un test de autoevaluación")
+    data = json.dumps(qs, ensure_ascii=False).replace("</", "<\\/")
+    body = "<div class='score noprint' id='score'></div><div id='qs'></div><div class='noprint'><button class='btn' id='fin'>Corregir todo</button><button class='btn sec' id='retry'>Repetir solo las falladas</button></div>"
+    script = r"""const Q=%s;let ans={},only=null;const E=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function norm(s){return String(s||'').toLowerCase().replace(/^[a-d][\).:-]\s+/,'').replace(/[\s.]+$/,'').trim()}
+function isOk(q,o){if(o==='__ok')return true;if(o==='__bad'||o===undefined)return false;const a=norm(q.answer),b=norm(o);if(!a||!b)return false;
+ if(a===b)return true;const L=String(q.answer||'').trim().toLowerCase().match(/^([a-d])(\)|\.|$)/);if(L&&q.options){const k='abcd'.indexOf(L[1]);if(norm(q.options[k])===b)return true}
+ return a.length>12&&(a.includes(b)||b.includes(a))}
+function draw(){let h='';Q.forEach((q,i)=>{if(only&&!only.has(i))return;h+=`<div class="card" id="q${i}"><span class="tag">${E(q.topic)}</span>${q.bloom?`<span class="tag">${E(q.bloom)}</span>`:''}<h3>${i+1}. ${E(q.question)}</h3>`;
+ if(q.type==='mcq'||q.type==='tf'){const op=q.type==='tf'&&!(q.options||[]).length?['Verdadero','Falso']:q.options;op.forEach(o=>h+=`<label class="opt" data-i="${i}" data-o="${E(o)}">${E(o)}</label>`)}
+ else h+=`<textarea data-i="${i}" placeholder="Escribe tu respuesta"></textarea><button class="btn sec" data-show="${i}">Ver respuesta modelo</button>`;
+ h+=`<div class="exp"><b>Respuesta:</b> ${E(q.answer)}<br>${E(q.explanation)}${(q.rubric||[]).length?'<br><b>Criterios:</b> '+q.rubric.map(E).join(' · '):''}</div></div>`});
+ document.getElementById('qs').innerHTML=h;
+ document.querySelectorAll('.opt').forEach(l=>l.onclick=()=>{const i=+l.dataset.i;if(ans[i]!==undefined)return;ans[i]=l.dataset.o;const q=Q[i];
+  const ok=isOk(q,l.dataset.o);l.classList.add(ok?'ok':'bad');if(!ok)document.querySelectorAll(`.opt[data-i="${i}"]`).forEach(x=>{if(isOk(q,x.dataset.o))x.classList.add('ok')});
+  document.getElementById('q'+i).classList.add('show');score()});
+ document.querySelectorAll('[data-show]').forEach(b=>b.onclick=()=>{const i=+b.dataset.show;document.getElementById('q'+i).classList.add('show');
+  if(ans[i]===undefined){ans[i]=confirm('¿Tu respuesta era correcta?')?'__ok':'__bad';score()}});score()}
+function score(){let ok=0,done=0,auto=0;Q.forEach((q,i)=>{if(ans[i]===undefined)return;done++;if(isOk(q,ans[i]))ok++});
+ document.getElementById('score').textContent=`Respondidas ${done}/${Q.length} · Aciertos ${ok}`+(done?` (${Math.round(ok/done*100)} %%)`:'')}
+document.getElementById('fin').onclick=()=>document.querySelectorAll('.card').forEach(c=>c.classList.add('show'));
+document.getElementById('retry').onclick=()=>{only=new Set(Q.map((q,i)=>i).filter(i=>!isOk(Q[i],ans[i])));ans={};draw()};draw();""" % data
+    p = _write(t, "test", title or "Test", _page(title or f"Test: {t['name']}", _describe(t) + f" · {len(qs)} preguntas", body, script))
+    return f"Test de {len(qs)} preguntas sobre «{t['name']}» abierto en Edge ({p.name}). Corrige solo y explica cada respuesta."
+
+
+def make_exam(t: dict, n: int = 0, minutes: int = 60, fmt: str = "") -> str:
+    qs, title = _questions(t, n or 10, fmt or "como un examen real del nivel: algunas de test, preguntas cortas, 2-3 de desarrollo y, si la asignatura lo tiene, problemas/ejercicios prácticos; puntúa sobre 10",
+                           "alta, como un examen real", f"un EXAMEN DE SIMULACRO de {minutes} minutos")
+    total = sum(float(q.get("points") or 1) for q in qs) or 1
+    body = (f"<div class='card'><b>Duración:</b> {minutes} min · <b>Puntuación total:</b> {total:g} · Responde en folio aparte. "
+            f"Lee todas las preguntas antes de empezar.</div>")
+    for i, q in enumerate(qs, 1):
+        body += f"<div class='card'><b>{i}.</b> ({_e(q.get('points') or 1)} p) {_e(q.get('question'))}"
+        if q.get("options"):
+            body += "<ol type='a'>" + "".join(f"<li>{_e(o)}</li>" for o in q["options"]) + "</ol>"
+        body += "</div>"
+    body += "<div class='key'><h2>Solucionario y criterios de corrección</h2>" + "".join(
+        f"<div class='card'><b>{i}.</b> {_e(q.get('answer'))}<br><span style='color:#5d5868'>{_e(q.get('explanation'))}</span>"
+        + (("<br><b>Criterios:</b> " + " · ".join(_e(r) for r in q.get('rubric') or [])) if q.get("rubric") else "") + "</div>"
+        for i, q in enumerate(qs, 1)) + "</div>"
+    p = _write(t, "examen", title or "Examen", _page(title or f"Examen: {t['name']}", _describe(t), body))
+    return f"Examen de simulacro ({len(qs)} preguntas, {minutes} min) abierto en Edge ({p.name}); el solucionario va al final."
+
+
+def make_flashcards(t: dict, n: int = 30) -> str:
+    j = _generate(t, f"""Crea {n} tarjetas de repaso (flashcards) que cubran TODO el temario: conceptos, definiciones, fórmulas, fechas, causas/consecuencias,
+diferencias entre conceptos parecidos y preguntas de aplicación cortas. Anverso = pregunta concreta; reverso = respuesta precisa y breve.
+Devuelve SOLO JSON: {{"cards":[{{"front":"...","back":"...","topic":"..."}}]}}""")
+    cards = [c for c in j.get("cards") or [] if c.get("front")]
+    csv = _folder(t) / f"anki_{documents.safe_name(t['name'])}.csv"
+    csv.write_text("\n".join('"' + c["front"].replace('"', '""') + '","' + str(c.get("back", "")).replace('"', '""') + '"' for c in cards), encoding="utf-8")
+    data = json.dumps(cards, ensure_ascii=False).replace("</", "<\\/")
+    body = "<div class='noprint score' id='pos'></div><div class='fc' id='fc'><div class='in'><div class='f' id='f'></div><div class='b' id='b'></div></div></div><div class='noprint'><button class='btn sec' id='prev'>‹ Anterior</button><button class='btn' id='flip'>Girar</button><button class='btn sec' id='next'>Siguiente ›</button><button class='btn sec' id='shuf'>Barajar</button></div>"
+    script = """let C=%s,i=0;const E=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function d(){const c=C[i];document.getElementById('fc').classList.remove('flip');document.getElementById('f').innerHTML=E(c.front);document.getElementById('b').innerHTML=E(c.back);document.getElementById('pos').textContent=`Tarjeta ${i+1}/${C.length} · ${c.topic||''}`}
+document.getElementById('fc').onclick=document.getElementById('flip').onclick=()=>document.getElementById('fc').classList.toggle('flip');
+document.getElementById('next').onclick=()=>{i=(i+1)%%C.length;d()};document.getElementById('prev').onclick=()=>{i=(i-1+C.length)%%C.length;d()};
+document.getElementById('shuf').onclick=()=>{C.sort(()=>Math.random()-.5);i=0;d()};d();""" % data
+    p = _write(t, "tarjetas", "Tarjetas", _page(f"Tarjetas: {t['name']}", _describe(t) + f" · {len(cards)} tarjetas · exportadas para Anki en {csv.name}", body, script))
+    return f"{len(cards)} tarjetas abiertas en Edge ({p.name}); también las tienes para Anki en {csv.name}."
+
+
+def oral_quiz(t: dict, n: int = 10, difficulty: str = "media-alta") -> str:
+    qs, _ = _questions(t, n, "preguntas para responder hablando: cortas de comprender/aplicar/analizar (sin opciones de test)",
+                       difficulty, "un examen oral")
+    lines = [f"{i}. [{q.get('topic', '')}] {q['question']} || RESPUESTA: {q.get('answer', '')} || POR QUÉ: {q.get('explanation', '')}"
+             for i, q in enumerate(qs, 1)]
+    return ("BANCO DE PREGUNTAS (solo para ti, no lo leas entero): haz las preguntas UNA A UNA en voz alta, espera la respuesta, "
+            "corrígela comparando con la RESPUESTA (acepta respuestas con otras palabras si la idea es correcta), explica brevemente "
+            "el porqué si falla, lleva la puntuación y al final di la nota y qué apartados repasar.\n" + "\n".join(lines))
+
+
+# ───────────────────────── tool ─────────────────────────
+def study_tool(parameters: dict, player=None, speak=None) -> str:
+    a = parameters or {}
+    act = (a.get("action") or "").lower()
+    st = _state()
+    try:
+        if act == "set_topic":
+            name = (a.get("topic") or "").strip()
+            if not name:
+                return "¿Qué tema estás estudiando?"
+            t = _topic(st, name) or {"name": name, "materials": [], "created": date.today().isoformat()}
+            for k in ("subject", "level", "exam_date", "notes", "lang"):
+                if a.get(k):
+                    t[k] = str(a[k]).strip()
+            if a.get("hours_per_day"):
+                t["hours_per_day"] = float(a["hours_per_day"])
+            st["topics"][t["name"]] = t
+            st["current"] = t["name"]
+            _save(st)
+            return (f"Tema actual: {_describe(t)}. Materiales: {len(t.get('materials', []))}. "
+                    "Si tienes apuntes o el temario en PDF/Word/fotos, dime cómo se llama el archivo y los uso para todo.")
+        if act == "list":
+            if not st["topics"]:
+                return "No hay temas guardados todavía."
+            return "Temas: " + "; ".join(f"{k}{' (actual)' if k == st.get('current') else ''} – {len(v.get('materials', []))} material(es)"
+                                         for k, v in st["topics"].items())
+        t = _topic(st, a.get("topic") or "")
+        if t is None and a.get("topic"):
+            t = {"name": a["topic"].strip(), "materials": [], "created": date.today().isoformat()}
+            for k in ("subject", "level", "exam_date"):
+                if a.get(k):
+                    t[k] = str(a[k]).strip()
+            st["topics"][t["name"]] = t
+            st["current"] = t["name"]
+        if t is None:
+            return "Primero dime qué tema estás estudiando (asignatura, tema y curso) o usa action=set_topic."
+        if act == "add_material":
+            p = documents.find_document(a.get("file") or "")
+            if not p:
+                return f"No encuentro el archivo «{a.get('file', '')}». Dime el nombre exacto o súbelo a «Mis archivos»."
+            if str(p) not in t["materials"]:
+                t["materials"].append(str(p))
+            st["topics"][t["name"]] = t
+            st["current"] = t["name"]
+            _save(st)
+            return f"Añadido «{p.name}» al tema {t['name']} ({len(t['materials'])} material(es)). Desde ahora lo uso para planes, resúmenes y preguntas."
+        if act == "remove_material":
+            t["materials"] = [m for m in t["materials"] if documents._norm(a.get("file", "")) not in documents._norm(Path(m).name)]
+            _save(st)
+            return f"Materiales del tema: {', '.join(Path(m).name for m in t['materials']) or 'ninguno'}."
+        _save(st)
+        n = int(a.get("count") or 0)
+        diff = a.get("difficulty") or "media-alta"
+        if act == "plan":
+            return make_plan(t, int(a.get("days") or 0), float(a.get("hours_per_day") or 0))
+        if act == "summary":
+            return make_summary(t, a.get("focus", ""), a.get("length") or "completo")
+        if act == "quiz":
+            return make_quiz(t, n or 15, diff, a.get("types", ""))
+        if act == "exam":
+            return make_exam(t, n, int(a.get("minutes") or 60), a.get("types", ""))
+        if act == "flashcards":
+            return make_flashcards(t, n or 30)
+        if act in ("oral_quiz", "ask", "questions"):
+            return oral_quiz(t, n or 10, diff)
+        if act == "status":
+            return _describe(t) + f". Materiales: {', '.join(Path(m).name for m in t.get('materials', [])) or 'ninguno'}."
+        return "Acciones: set_topic, add_material, plan, summary, quiz, exam, flashcards, oral_quiz, list, status."
+    except Exception as e:
+        return f"No he podido prepararlo: {e}"
+
+
+STUDY_DECLARATION = {
+    "name": "study",
+    "description": (
+        "Professional study help ON THE TOPIC THE STUDENT IS STUDYING and based on THEIR OWN notes. "
+        "set_topic (subject, topic, level e.g. '2º Bachillerato', 'universidad 1º', exam_date YYYY-MM-DD) when they say what they "
+        "study; add_material (file name) when they mention notes/temario/PDF/slides/photos; plan (study plan until the exam); "
+        "summary (professional summary); quiz (interactive test in Edge); exam (printable mock exam with answer key); "
+        "flashcards (cards + Anki); oral_quiz (question bank for YOU to ask aloud one by one and correct); list; status. "
+        "ALWAYS use this tool for exams, tests, questions, plans, summaries or flashcards about a study topic — never improvise questions."),
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | quiz | exam | flashcards | oral_quiz | list | status"},
+            "topic": {"type": "STRING", "description": "Topic (e.g. 'La Segunda República', 'Derivadas', 'Contract law: formation'). Empty = current topic"},
+            "subject": {"type": "STRING"}, "level": {"type": "STRING"}, "exam_date": {"type": "STRING", "description": "YYYY-MM-DD"},
+            "file": {"type": "STRING", "description": "Name of the notes file (add_material)"},
+            "count": {"type": "INTEGER", "description": "Number of questions/cards"},
+            "difficulty": {"type": "STRING", "description": "baja | media | media-alta | alta"},
+            "minutes": {"type": "INTEGER"}, "days": {"type": "INTEGER"}, "hours_per_day": {"type": "NUMBER"},
+            "focus": {"type": "STRING", "description": "Part of the topic to focus on"},
+            "types": {"type": "STRING", "description": "Question types wanted (test, desarrollo, problemas…)"},
+            "notes": {"type": "STRING", "description": "Extra instructions from the student (teacher's style, what goes in the exam…)"},
+        },
+        "required": ["action"],
+    },
+}
