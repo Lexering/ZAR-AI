@@ -175,7 +175,7 @@ def _generate(t: dict, task: str) -> dict:
         except Exception as e:
             print(f"[ZAR] Estudio: no pude leer {p.name}: {e}")
     has_mat = bool(parts)
-    lang = t.get("lang") or "español"
+    lang = _lang_name(t)
     head = (f"Eres un/a profesor/a experto/a y examinador/a oficial de «{t.get('subject') or t['name']}» "
             f"{'para el nivel ' + t['level'] if t.get('level') else ''}. {_describe(t)}.\n"
             + ("BASA TODO EN EL MATERIAL ADJUNTO (son los apuntes, cuadernos y temario del alumno). Céntrate en el tema "
@@ -237,7 +237,43 @@ def _page(title: str, meta: str, body: str, script: str = "") -> str:
             f"{body}</main>{('<script>' + script + '</script>') if script else ''}</body></html>")
 
 
+def _is_en(t: dict) -> bool:
+    return str(t.get("lang") or "").lower().strip().startswith(("en", "ing"))
+
+
+def _lang_name(t: dict) -> str:
+    if _is_en(t):
+        return ("INGLÉS (British English). TODO el contenido — títulos, preguntas, opciones, respuestas, explicaciones y criterios — "
+                "en inglés, aunque estas instrucciones estén en español")
+    return t.get("lang") or "español"
+
+
+_UI_EN = [("Copiar informe para mi chat de estudios", "Copy report for my study chat"), ("Entregar examen y ver la nota", "Submit exam and see my mark"),
+          ("Empezar (cronómetro)", "Start (timer)"), ("Ver respuesta y corregirme", "See the answer and mark myself"),
+          ("¿Cuántos puntos te pondrías?", "How many marks would you give yourself?"), ("Escribe tu respuesta como en el examen…", "Write your answer as in the exam…"),
+          ("Criterios de corrección:", "Marking criteria:"), ("Repetir solo las falladas", "Retry only the wrong ones"), ("Ver respuesta modelo", "See model answer"),
+          ("Escribe tu respuesta", "Write your answer"), ("¿Tu respuesta era correcta?", "Was your answer right?"), ("Corregir todo", "Check everything"),
+          ("¡Tiempo! Se acabó el examen.", "Time's up! The exam is over."), ("¿Entregar el examen y ver la nota?", "Submit the exam and see your mark?"),
+          ("Examen en marcha…", "Exam running…"), ("Informe copiado ✓", "Report copied ✓"), ("Imprimir / guardar PDF", "Print / save PDF"),
+          ("preguntas respondidas. Las que no respondiste cuentan 0.", "questions answered. Unanswered questions score 0."),
+          ("Nota final:", "Final mark:"), ("Respondidas", "Answered"), ("Aciertos", "Correct"), ("Puntos", "Marks"), (" puntos ·", " marks ·"),
+          ("Nota ", "Mark "), ("Respuesta:", "Answer:"), ("'Verdadero','Falso'", "'True','False'"), ("Tema:", "Topic:"), ("Asignatura:", "Subject:"),
+          ("Nivel:", "Level:"), ("Examen:", "Exam:"), ("preguntas", "questions"), ("Tienes <b>", "You have <b>"), ("minutos</b>. Pulsa «Empezar» para poner el "
+          "cronómetro. Las preguntas de test se corrigen al momento; en las de desarrollo escribe tu respuesta, mira la respuesta modelo con sus "
+          "criterios y ponte la nota.", "minutes</b>. Press «Start» to run the timer. Multiple-choice questions are marked instantly; for written "
+          "questions write your answer, then check the model answer and its marking criteria and mark yourself."),
+          ("Claves para el examen", "Exam keys"), ("Objetivos", "Objectives"), ("Temario", "Syllabus"), ("Sesiones", "Sessions"),
+          ("Técnica:", "Technique:"), ("Lo dominas si:", "You've mastered it if:"), ("Hitos", "Milestones"), ("Consejos", "Tips"), ("Día ", "Day "),
+          ("Ejemplos", "Examples"), ("Errores típicos", "Common mistakes"), ("Repaso rápido (último día)", "Quick review (last day)"),
+          ("Consejos para el examen", "Exam tips"), ("Fórmulas y datos clave", "Key data"), ("Relaciones entre conceptos", "Links between concepts"),
+          ("Anterior", "Previous"), ("Siguiente", "Next"), ("Girar", "Flip"), ("Barajar", "Shuffle"), ("Tarjeta ", "Card ")]
+
+
 def _write(t: dict, kind: str, title: str, page: str) -> Path:
+    if _is_en(t):
+        for es_, en_ in sorted(_UI_EN, key=lambda x: -len(x[0])):
+            page = page.replace(es_, en_)
+        page = page.replace("<html lang='es'>", "<html lang='en'>")
     p = documents.unique_path(_folder(t), f"{kind}_{date.today():%Y-%m-%d}", ".html")
     p.write_text(page, encoding="utf-8")
     _open(p)
@@ -848,6 +884,8 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             _save(st)
             return f"Materiales del tema: {', '.join(Path(m).name for m in t['materials']) or 'ninguno'}."
         _save(st)
+        if a.get("lang"):                                # this request in a given language (topic setting untouched)
+            t = dict(t, lang=a["lang"])
         n = int(a.get("count") or 0)
         diff = a.get("difficulty") or "media-alta"
         if act == "plan":
@@ -956,7 +994,7 @@ STUDY_DECLARATION = {
             "style": {"type": "STRING", "description": "story: extra style wishes"},
             "read_aloud": {"type": "BOOLEAN", "description": "story: false = only open it in Edge, don't narrate"},
             "chapter": {"type": "INTEGER", "description": "story_chapter: chapter number to tell"},
-            "lang": {"type": "STRING", "description": "story narration language: es | en"},
+            "lang": {"type": "STRING", "description": "Language of what you create: en (English) | es (Spanish). ALWAYS pass en when the user asks for it in English (exam, test, summary, plan, flashcards, story). On set_topic it becomes the default for that topic."},
             "types": {"type": "STRING", "description": "Question types wanted (test, desarrollo, problemas…)"},
             "notes": {"type": "STRING", "description": "Extra instructions from the student (teacher's style, what goes in the exam…)"},
         },
