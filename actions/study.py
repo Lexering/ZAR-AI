@@ -253,7 +253,7 @@ _UI_EN = [("Copiar informe para mi chat de estudios", "Copy report for my study 
           ("¿Cuántos puntos te pondrías?", "How many marks would you give yourself?"), ("Escribe tu respuesta como en el examen…", "Write your answer as in the exam…"),
           ("Criterios de corrección:", "Marking criteria:"), ("Repetir solo las falladas", "Retry only the wrong ones"), ("Ver respuesta modelo", "See model answer"),
           ("Escribe tu respuesta", "Write your answer"), ("¿Tu respuesta era correcta?", "Was your answer right?"), ("Corregir todo", "Check everything"),
-          ("¡Tiempo! Se acabó el examen.", "Time's up! The exam is over."), ("¿Entregar el examen y ver la nota?", "Submit the exam and see your mark?"),
+          ("¡Tiempo! Se acabó el examen.", "Time is up! The exam is over."), ("¿Entregar el examen y ver la nota?", "Submit the exam and see your mark?"),
           ("Examen en marcha…", "Exam running…"), ("Informe copiado ✓", "Report copied ✓"), ("Imprimir / guardar PDF", "Print / save PDF"),
           ("preguntas respondidas. Las que no respondiste cuentan 0.", "questions answered. Unanswered questions score 0."),
           ("Nota final:", "Final mark:"), ("Respondidas", "Answered"), ("Aciertos", "Correct"), ("Puntos", "Marks"), (" puntos ·", " marks ·"),
@@ -272,7 +272,7 @@ _UI_EN = [("Copiar informe para mi chat de estudios", "Copy report for my study 
 def _write(t: dict, kind: str, title: str, page: str) -> Path:
     if _is_en(t):
         for es_, en_ in sorted(_UI_EN, key=lambda x: -len(x[0])):
-            page = page.replace(es_, en_)
+            page = page.replace(es_, re.sub(r"(?<=\w)'(?=\w)", "’", en_))     # never a bare ' inside the page's JS
         page = page.replace("<html lang='es'>", "<html lang='en'>")
     p = documents.unique_path(_folder(t), f"{kind}_{date.today():%Y-%m-%d}", ".html")
     p.write_text(page, encoding="utf-8")
