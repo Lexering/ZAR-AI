@@ -1619,7 +1619,11 @@ class JarvisLive:
         self._cut_until    = 0.0      # you interrupted: the rest of the old answer is not played
         self._out_levels   = collections.deque(maxlen=64)   # (time, rms) of what the speakers just played
         self._echo_gain    = 0.0      # mic level ÷ speaker level while you're quiet (learnt)
-        self._noise_rms    = 200.0
+        self._bg_rms       = 200.0    # mic level in the silences of ZAR's speech (barge-in)
+        self._hold_voice   = 0        # frames with your voice after ZAR stopped for you
+        self._hold_watch   = 0.0
+        self._vlog_t       = 0.0
+        self._drop_old     = False
         self._turn_rx = 0             # bytes of voice received / played in the current answer
         self._turn_play = 0
         self._turn_text = ""          # what ZAR is saying in the current answer (transcript so far)
@@ -2491,6 +2495,11 @@ class JarvisLive:
                     self._awake_until = now_m + AWAKE_WINDOW_S
 
             if not jarvis_speaking:
+                if time.monotonic() < self._hold_watch:
+                    smp = (raw_in if MIC_AUTO_GAIN else indata)[:, 0].astype(np.float32)
+                    lv = float(np.sqrt(np.mean(smp * smp))) if smp.size else 0.0
+                    if lv > max(self._bg_rms * 2.5, BARGE_IN_MIN_RMS * 0.5, 250.0):
+                        self._hold_voice += 1
                 self._loud_frames = 0
                 self._prebuffer.clear()
                 if self._vid is not None:
@@ -2531,7 +2540,7 @@ class JarvisLive:
                 threshold = max(BARGE_IN_MIN_RMS * (2.0 if warm else 1.0), self._echo_rms * BARGE_IN_ECHO_RATIO)
             else:
                 threshold = max(BARGE_IN_MIN_RMS * (1.6 if warm else 0.8),
-                                self._echo_gain * out_now * BARGE_IN_VOICE_RATIO + self._noise_rms * 2.0)
+                                self._echo_gain * out_now * BARGE_IN_VOICE_RATIO + self._bg_rms * 2.0)
 
             if rms > threshold:
                 self._loud_frames += 1
@@ -2545,7 +2554,7 @@ class JarvisLive:
                     # stop talking right away (don't wait for Gemini) and drop the rest of that answer
                     self._cut_until = now + 8.0
                     loop.call_soon_threadsafe(self._on_barge_in)
-                    print(f"[ZAR] Interrupción detectada (voz {rms:.0f} > umbral {threshold:.0f})")
+                    self._vlog(f"interrupción por volumen (voz {rms:.0f} > umbral {threshold:.0f})")
             else:
                 self._loud_frames = 0
                 self._prebuffer.clear()
@@ -2555,7 +2564,11 @@ class JarvisLive:
                     g = min(rms / out_now, 3.0)
                     self._echo_gain = g if self._echo_gain <= 0 else 0.95 * self._echo_gain + 0.05 * g
                 elif out_now < 50:
-                    self._noise_rms = 0.95 * self._noise_rms + 0.05 * rms
+                    self._bg_rms = 0.95 * self._bg_rms + 0.05 * rms
+                if now - self._vlog_t > 4:              # diagnostics while ZAR talks (memory/voice_log.txt)
+                    self._vlog_t = now
+                    self._vlog(f"hablando: micro {rms:.0f} · eco estimado {self._echo_gain * out_now:.0f} · umbral {threshold:.0f} · "
+                               f"ganancia eco {self._echo_gain:.2f}")
 
         try:
             with sd.InputStream(
@@ -2603,8 +2616,9 @@ class JarvisLive:
                 try:
                     import vosk
                     rec = vosk.KaldiRecognizer(mdl, SEND_SAMPLE_RATE)
+                    self._vlog("detector por palabras listo")
                 except Exception as e:
-                    print(f"[ZAR] Detector de voz mientras hablo no disponible: {e}")
+                    self._vlog(f"detector por palabras NO disponible: {e}")
                     self._talk_q = queue.Queue(maxsize=1)
                     return
             loud = (loud + [lv])[-12:]
@@ -2620,6 +2634,8 @@ class JarvisLive:
             if not txt or txt == seen:
                 continue
             seen = "" if final else txt
+            if final:
+                self._vlog(f"el detector oye: «{txt[:80]}»")
             words = norm(txt)
             if not words:
                 continue
@@ -2634,7 +2650,7 @@ class JarvisLive:
                                              "oye", "perdona", "pregunta", "sigue", "alto")]
             if name or (cmd and voiced >= 2) or (len(novel) >= 2 and voiced >= 3):
                 why = "tu nombre" if name else (f"orden: {cmd[0]}" if cmd else f"palabras nuevas: {' '.join(novel[:4])}")
-                print(f"[ZAR] Te oigo hablar mientras hablo ({why}): me callo")
+                self._vlog(f"te oigo hablar mientras hablo ({why}): me callo")
                 try:
                     rec.Reset()
                 except Exception:
@@ -2654,6 +2670,18 @@ class JarvisLive:
         self._cut_until = now + 8.0
         self._on_barge_in()
 
+    def _vlog(self, msg: str):
+        print(f"[ZAR] Voz: {msg}")
+        try:
+            lf = Path(__file__).resolve().parent / "memory" / "voice_log.txt"
+            lf.parent.mkdir(parents=True, exist_ok=True)
+            if lf.exists() and lf.stat().st_size > 400_000:
+                lf.write_text("", encoding="utf-8")
+            with lf.open("a", encoding="utf-8") as f:
+                f.write(f"{datetime.now():%H:%M:%S}  {msg}\n")
+        except Exception:
+            pass
+
     def _on_barge_in(self):
         """You spoke over ZAR: stop at once; if it turns out you said nothing, carry on where it stopped."""
         rx, played = max(1, self._turn_rx), self._turn_play
@@ -2671,6 +2699,8 @@ class JarvisLive:
         self._held, self._holding, self._held_done = held, True, False
         self._flush_playback()
         t0 = time.monotonic()
+        self._hold_voice, self._hold_watch = 0, t0 + RESUME_AFTER_S + 0.5
+        self._vlog(f"me callo (oído: …{said[-60:]})")
         if self._resume_task and not self._resume_task.done():
             self._resume_task.cancel()
         self._resume_task = asyncio.ensure_future(self._resume_if_silent(t0, said, text))
@@ -2681,7 +2711,12 @@ class JarvisLive:
             await asyncio.sleep(0.3)
         await asyncio.sleep(1.0)
         held, self._held, self._holding = self._held, [], False
-        if self._last_user_text_t > t0 or not self.session:
+        spoke = self._last_user_text_t > t0 or self._hold_voice >= 6
+        self._vlog(f"tras callarme: transcripción={'sí' if self._last_user_text_t > t0 else 'no'} · tramos de voz={self._hold_voice} "
+                   f"· Gemini cortó={'sí' if self._srv_cut_t >= t0 else 'no'} → {'te escucho' if spoke else 'sigo'}")
+        if spoke and self._srv_cut_t < t0:
+            self._drop_old = True       # Gemini didn't notice you: drop the rest of the old answer until it ends
+        if spoke or not self.session:
             if self._held_done:
                 self._turn_rx = self._turn_play = 0
                 self._turn_text = ""
@@ -2755,7 +2790,7 @@ class JarvisLive:
                             for i in range(0, len(data), step):
                                 self._held.append(data[i:i + step])
                             data = b""
-                        elif time.monotonic() < self._cut_until:
+                        elif self._drop_old or time.monotonic() < self._cut_until:
                             data = b""            # the answer you interrupted: don't play the rest
                         for i in range(0, len(data), step):
                             self.audio_in_queue.put_nowait(data[i:i + step])
@@ -2785,6 +2820,7 @@ class JarvisLive:
                         sc = response.server_content
 
                         if getattr(sc, "interrupted", False):
+                            self._drop_old = False
                             self._srv_cut_t = time.monotonic()
                             self._held = []
                             self._cut_until = 0.0
@@ -2813,6 +2849,7 @@ class JarvisLive:
 
                         if sc.turn_complete:
                             self._cut_until = 0.0
+                            self._drop_old = False
                             if self._holding:
                                 self._held_done = True       # set again if the held rest is played
                             else:
