@@ -440,6 +440,10 @@ except Exception as _e:
 try:
     from actions import study as study_mod
     _OFFICE_TOOLS.append(study_mod.STUDY_DECLARATION)
+    try:
+        study_mod.notebook_dirs()          # creates Documentos\ZAR\Cuadernos with a how-to the first time
+    except Exception:
+        pass
 except Exception as _e:
     print(f"[ZAR] Study tools disabled: {_e}")
     study_mod = None
@@ -1506,7 +1510,7 @@ def _zar_rules() -> str:
         "what they study ALWAYS use study (exam / quiz / plan / summary / flashcards) — NEVER invent questions yourself: yours "
         "end up too basic or off-topic. If they want you to ask questions out loud, call study action=oral_quiz and ask the "
         "returned questions ONE AT A TIME, wait, correct each answer against the key (accept other wording), explain briefly, "
-        "keep score and finish with the grade and what to review. If you don't know the topic yet, ask which subject, topic "
+        "keep score and finish with the grade and what to review; then offer to send the result to their study chat (study action=report with score, weak, failed). Their notebooks in Documentos\\ZAR\\Cuadernos are used automatically for the matching subject. If they give you the link of their study chat, call study action=set_chat. If you don't know the topic yet, ask which subject, topic "
         "and course first. Generating takes ~20-60 s: say you're preparing it.\n\n"
         "FREE AGENTS: if the user mentions agents, the team, a programmer, researcher, translator, writer, analyst "
         "or summariser, or asks another AI, call agente (modo=equipo for the team). If they say an agent answer was "

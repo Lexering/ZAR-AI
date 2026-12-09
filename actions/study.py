@@ -70,17 +70,99 @@ def _describe(t: dict) -> str:
     return " · ".join(bits)
 
 
+# ───────────────────────── cuadernos (notebooks from the study chat) ─────────────────────────
+NB_EXTS = documents.DOC_EXTS | {".htm", ".mhtml", ".mht"}
+_STOP = {"the", "and", "of", "de", "del", "la", "el", "los", "las", "y", "en", "law", "laws", "derecho", "legal", "tema",
+         "temas", "unidad", "unit", "lecture", "week", "semana", "cuaderno", "cuadernos", "notes", "apuntes", "notebook",
+         "intro", "introduction", "introduccion", "curso", "course", "test", "exam", "examen", "para", "con", "una", "uno"}
+
+
+def notebook_dirs() -> list[Path]:
+    """Documentos\\ZAR\\Cuadernos (created with a how-to) and, if it exists, OneDrive\\ZAR\\Cuadernos."""
+    main = documents.output_dir() / "Cuadernos"
+    if not main.exists():
+        try:
+            main.mkdir(parents=True, exist_ok=True)
+            (main / "LEEME.txt").write_text(
+                "Guarda aquí tus cuadernos y apuntes (PDF, HTML, Word, PowerPoint, fotos...).\n"
+                "Haz una carpeta por asignatura, por ejemplo: «Criminal Law», «Private Law», «Scottish Legal System».\n"
+                "ZAR los usa solo cuando le dices qué estás estudiando: los tests, resúmenes, planes y exámenes salen de aquí.\n",
+                encoding="utf-8")
+        except Exception:
+            pass
+    dirs = [main]
+    for od in (os.environ.get("OneDrive"), os.environ.get("OneDriveConsumer"), str(Path.home() / "OneDrive")):
+        if od and (Path(od) / "ZAR" / "Cuadernos").is_dir() and (Path(od) / "ZAR" / "Cuadernos") not in dirs:
+            dirs.append(Path(od) / "ZAR" / "Cuadernos")
+    return [d for d in dirs if d.is_dir()]
+
+
+def _words(text: str) -> set[str]:
+    n = documents._norm(text or "")
+    out = set()
+    for w in re.split(r"[^a-z0-9]+", n):
+        if len(w) >= 4 and w not in _STOP:
+            out.add(w[:7])                       # «scotland»/«scottish» stay different, «contracts»/«contract» match
+    return out
+
+
+def notebooks() -> list[tuple[str, Path]]:
+    """(label, file) for every notebook: label = its subject folder + file name."""
+    out = []
+    for root in notebook_dirs():
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and p.suffix.lower() in NB_EXTS and not p.name.startswith(("~$", ".")) and p.name != "LEEME.txt":
+                rel = p.relative_to(root)
+                out.append((" ".join(rel.parts[:-1]) + " " + p.stem, p))
+    return out
+
+
+def matching_notebooks(t: dict) -> list[Path]:
+    """Notebooks whose subject folder or name match the topic / subject (e.g. «Criminal Law» ↔ LS1020 Criminal Law of Scotland)."""
+    keys = _words(t.get("name", "")) | _words(t.get("subject", ""))
+    codes = set(re.findall(r"[a-z]{2}\d{3,4}", documents._norm((t.get("name", "") + " " + t.get("subject", "")))))
+    scored = []
+    for label, p in notebooks():
+        lw = _words(label)
+        hit = len(keys & lw) + (3 if codes & set(re.findall(r"[a-z]{2}\d{3,4}", documents._norm(label))) else 0)
+        if hit:
+            scored.append((hit, p.stat().st_mtime, p))
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    return [p for _, _, p in scored]
+
+
+def _html_text(p: Path) -> str:
+    """Text of a saved web page / interactive notebook: no styles, tags out, the text inside scripts kept (data lives there)."""
+    raw = p.read_text(encoding="utf-8", errors="ignore")
+    raw = re.sub(r"(?is)<style.*?</style>|<svg.*?</svg>|<!--.*?-->", " ", raw)
+    raw = re.sub(r"(?is)data:[a-z/+.-]+;base64,[a-z0-9+/=]+", " ", raw)
+    raw = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h\d|tr|section)>", "\n", raw)
+    txt = html.unescape(re.sub(r"(?s)<[^>]+>", " ", raw))
+    txt = re.sub(r"[ \t]+", " ", txt)
+    return re.sub(r"\n\s*\n+", "\n\n", txt).strip()
+
+
+def _sources(t: dict) -> list[Path]:
+    seen, out = set(), []
+    for m in [Path(x) for x in t.get("materials", [])] + matching_notebooks(t):
+        k = str(m).lower()
+        if k not in seen and m.exists():
+            seen.add(k)
+            out.append(m)
+    return out[:12]
+
+
 # ───────────────────────── Gemini ─────────────────────────
 def _generate(t: dict, task: str) -> dict:
     """Asks Gemini with the student's own materials attached (PDFs and images directly, the rest as text)."""
     from google.genai import types
     client = documents._gemini()
     parts = []
-    for m in t.get("materials", [])[:12]:
-        p = Path(m)
-        if not p.exists():
-            continue
+    for p in _sources(t):
         try:
+            if p.suffix.lower() in (".html", ".htm", ".mhtml", ".mht"):
+                parts.append(f"[Cuaderno/apuntes: {p.name}]\n" + _html_text(p)[:400_000])
+                continue
             part = documents._file_part(p, client)
             parts.append(part if not isinstance(part, str) else part[:400_000])
         except Exception as e:
@@ -89,8 +171,10 @@ def _generate(t: dict, task: str) -> dict:
     lang = t.get("lang") or "español"
     head = (f"Eres un/a profesor/a experto/a y examinador/a oficial de «{t.get('subject') or t['name']}» "
             f"{'para el nivel ' + t['level'] if t.get('level') else ''}. {_describe(t)}.\n"
-            + ("BASA TODO EXCLUSIVAMENTE EN EL MATERIAL ADJUNTO (son los apuntes y el temario del alumno): cubre todos sus "
-               "apartados de forma proporcional, usa su terminología y no metas contenidos que no estén en él. "
+            + ("BASA TODO EN EL MATERIAL ADJUNTO (son los apuntes, cuadernos y temario del alumno). Céntrate en el tema "
+               f"«{t['name']}»: si el material abarca más (toda la asignatura), usa solo la parte de ese tema; si el tema es la "
+               "asignatura entera, cubre todos sus apartados de forma proporcional. Usa su terminología, sus casos y su legislación, "
+               "y no metas contenidos que no estén en él. Si el material está en dos idiomas, respeta los términos originales. "
                if has_mat else
                "No hay apuntes adjuntos: usa el temario oficial habitual de ese nivel para ese tema, con rigor académico y "
                "sin salirte del tema. ")
@@ -256,7 +340,7 @@ def make_quiz(t: dict, n: int = 15, difficulty: str = "media-alta", types_: str 
     qs, title = _questions(t, n, types_ or "mayoría de test (mcq) con alguna de verdadero/falso (tf) y 3-4 de respuesta corta (short)",
                            difficulty, "un test de autoevaluación")
     data = json.dumps(qs, ensure_ascii=False).replace("</", "<\\/")
-    body = "<div class='score noprint' id='score'></div><div id='qs'></div><div class='noprint'><button class='btn' id='fin'>Corregir todo</button><button class='btn sec' id='retry'>Repetir solo las falladas</button></div>"
+    body = "<div class='score noprint' id='score'></div><div id='qs'></div><div class='noprint'><button class='btn' id='fin'>Corregir todo</button><button class='btn sec' id='retry'>Repetir solo las falladas</button><button class='btn' id='rep'>Copiar informe para mi chat de estudios</button></div>"
     script = r"""const Q=%s;let ans={},only=null;const E=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function norm(s){return String(s||'').toLowerCase().replace(/^[a-d][\).:-]\s+/,'').replace(/[\s.]+$/,'').trim()}
 function isOk(q,o){if(o==='__ok')return true;if(o==='__bad'||o===undefined)return false;const a=norm(q.answer),b=norm(o);if(!a||!b)return false;
@@ -275,7 +359,8 @@ function draw(){let h='';Q.forEach((q,i)=>{if(only&&!only.has(i))return;h+=`<div
 function score(){let ok=0,done=0,auto=0;Q.forEach((q,i)=>{if(ans[i]===undefined)return;done++;if(isOk(q,ans[i]))ok++});
  document.getElementById('score').textContent=`Respondidas ${done}/${Q.length} · Aciertos ${ok}`+(done?` (${Math.round(ok/done*100)} %%)`:'')}
 document.getElementById('fin').onclick=()=>document.querySelectorAll('.card').forEach(c=>c.classList.add('show'));
-document.getElementById('retry').onclick=()=>{only=new Set(Q.map((q,i)=>i).filter(i=>!isOk(Q[i],ans[i])));ans={};draw()};draw();""" % data
+const META=%s, CHAT=%s;
+document.getElementById('retry').onclick=()=>{only=new Set(Q.map((q,i)=>i).filter(i=>!isOk(Q[i],ans[i])));ans={};draw()};draw();""" % (data, json.dumps(_describe(t), ensure_ascii=False), json.dumps(_state().get("chat_url") or "")) + QUIZ_REPORT_JS
     p = _write(t, "test", title or "Test", _page(title or f"Test: {t['name']}", _describe(t) + f" · {len(qs)} preguntas", body, script))
     return f"Test de {len(qs)} preguntas sobre «{t['name']}» abierto en Edge ({p.name}). Corrige solo y explica cada respuesta."
 
@@ -327,6 +412,79 @@ def oral_quiz(t: dict, n: int = 10, difficulty: str = "media-alta") -> str:
             "el porqué si falla, lleva la puntuación y al final di la nota y qué apartados repasar.\n" + "\n".join(lines))
 
 
+# ───────────────────────── progress report for the study chat ─────────────────────────
+def _copy(text: str) -> bool:
+    try:
+        import pyperclip
+        pyperclip.copy(text)
+        return True
+    except Exception:
+        pass
+    try:
+        if os.name == "nt":
+            subprocess.run(["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+                           input=text.encode("utf-8"), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=10)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _open_url(url: str):
+    try:
+        if os.name == "nt":
+            subprocess.Popen(["cmd", "/c", "start", "", "msedge", url], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            import webbrowser
+            webbrowser.open(url)
+    except Exception:
+        import webbrowser
+        webbrowser.open(url)
+
+
+def make_report(st: dict, t: dict, a: dict) -> str:
+    """After a quiz / oral exam: a short report for the study chat (copied, saved, and the chat opened)."""
+    lines = [f"Informe de estudio de ZAR — {datetime.now():%d/%m/%Y %H:%M}", _describe(t)]
+    if a.get("score"):
+        lines.append(f"Resultado: {a['score']}")
+    if a.get("weak"):
+        lines.append(f"Lo que más me cuesta: {a['weak']}")
+    if a.get("failed"):
+        lines.append("Preguntas falladas:\n" + "\n".join("- " + x.strip(" -") for x in re.split(r"\n|;|\|", a["failed"]) if x.strip()))
+    if a.get("strong"):
+        lines.append(f"Lo que ya domino: {a['strong']}")
+    lines.append("Por favor, refuerza esos puntos en mi cuaderno de este tema (con explicación sencilla, ejemplos y casos) "
+                 "y dime qué repasar antes del examen.")
+    text = "\n".join(lines)
+    t.setdefault("progress", []).append({"date": datetime.now().isoformat(timespec="minutes"), "score": a.get("score", ""),
+                                         "weak": a.get("weak", ""), "failed": a.get("failed", "")})
+    t["progress"] = t["progress"][-30:]
+    p = documents.unique_path(_folder(t), f"informe_{date.today():%Y-%m-%d}", ".txt")
+    p.write_text(text, encoding="utf-8")
+    copied = _copy(text)
+    url = st.get("chat_url") or ""
+    if url:
+        _open_url(url)
+    return (("Informe copiado. " if copied else f"No pude copiarlo; está guardado en {p.name}. ")
+            + ("He abierto tu chat de estudios: solo pega con Ctrl+V y envía." if url else
+               "Si me das el enlace de tu chat de estudios, la próxima vez te lo abro directamente."))
+
+
+QUIZ_REPORT_JS = r"""
+function report(){let ok=0,done=0,fails=[],topics={};Q.forEach((q,i)=>{if(ans[i]===undefined)return;done++;
+ if(isOk(q,ans[i])){ok++}else{fails.push(`- ${q.question}\n  Mi respuesta: ${ans[i]==='__bad'?'(fallada)':ans[i]}\n  Correcta: ${q.answer}`);topics[q.topic||'general']=(topics[q.topic||'general']||0)+1}});
+ const weak=Object.entries(topics).sort((a,b)=>b[1]-a[1]).map(x=>x[0]).join(', ');
+ return `Informe de estudio de ZAR — ${new Date().toLocaleString()}\n${META}\nResultado del test: ${ok}/${done} (${done?Math.round(ok/done*100):0} %)`+
+  (weak?`\nApartados donde fallo: ${weak}`:'')+(fails.length?`\nPreguntas falladas:\n${fails.join('\n')}`:'')+
+  `\nPor favor, refuerza esos puntos en mi cuaderno de este tema (explicación sencilla, ejemplos y casos) y dime qué repasar antes del examen.`}
+document.getElementById('rep').onclick=()=>{const t=report();let ok=false;
+ try{const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();ok=document.execCommand('copy');a.remove()}catch(e){}
+ if(!ok&&navigator.clipboard)navigator.clipboard.writeText(t).catch(()=>{});
+ document.getElementById('rep').textContent=CHAT?'Informe copiado ✓ — pégalo en tu chat (Ctrl+V)':'Informe copiado ✓ — pégalo en tu chat de estudios (Ctrl+V)';
+ if(CHAT) window.open(CHAT,'_blank')};
+"""
+
+
 # ───────────────────────── tool ─────────────────────────
 def study_tool(parameters: dict, player=None, speak=None) -> str:
     a = parameters or {}
@@ -346,8 +504,37 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             st["topics"][t["name"]] = t
             st["current"] = t["name"]
             _save(st)
+            nb = matching_notebooks(t)
             return (f"Tema actual: {_describe(t)}. Materiales: {len(t.get('materials', []))}. "
-                    "Si tienes apuntes o el temario en PDF/Word/fotos, dime cómo se llama el archivo y los uso para todo.")
+                    + (f"Cuadernos de este tema que usaré: {', '.join(p.name for p in nb[:5])}. " if nb else
+                       "No hay cuadernos de este tema en la carpeta Cuadernos. ")
+                    + "Si tienes más apuntes en PDF/Word/fotos, dime cómo se llama el archivo y los uso para todo.")
+        if act in ("set_chat", "chat_link"):
+            url = (a.get("url") or a.get("file") or "").strip()
+            if not re.match(r"https?://", url):
+                return "Pásame el enlace completo de tu chat de estudios (empieza por https://claude.ai/...). Mejor escríbelo en el chat de ZAR."
+            st["chat_url"] = url
+            _save(st)
+            return "Guardado el enlace de tu chat de estudios: después de cada test o examen oral te lo abro con el informe copiado."
+        if act in ("open_chat",):
+            if not st.get("chat_url"):
+                return "Todavía no tengo el enlace de tu chat de estudios. Escríbemelo en el chat de ZAR."
+            _open_url(st["chat_url"])
+            return "Abierto tu chat de estudios."
+        if act in ("notebooks", "cuadernos"):
+            nbs = notebooks()
+            if a.get("open"):
+                documents.open_file(notebook_dirs()[0])
+            if not nbs:
+                return (f"La carpeta de cuadernos está vacía ({notebook_dirs()[0]}). Guarda ahí tus cuadernos, una carpeta por asignatura. "
+                        "La he abierto." if a.get("open") else
+                        f"No hay cuadernos todavía. Guárdalos en {notebook_dirs()[0]}, una carpeta por asignatura.")
+            groups: dict[str, list[str]] = {}
+            for label, p in nbs:
+                root = next((r for r in notebook_dirs() if str(p).startswith(str(r))), p.parent)
+                sub = p.relative_to(root).parts[0] if len(p.relative_to(root).parts) > 1 else "(sin carpeta)"
+                groups.setdefault(sub, []).append(p.name)
+            return "Cuadernos: " + "; ".join(f"{k}: {', '.join(v[:6])}{' …' if len(v) > 6 else ''}" for k, v in groups.items())
         if act == "list":
             if not st["topics"]:
                 return "No hay temas guardados todavía."
@@ -393,8 +580,14 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
         if act in ("oral_quiz", "ask", "questions"):
             return oral_quiz(t, n or 10, diff)
         if act == "status":
-            return _describe(t) + f". Materiales: {', '.join(Path(m).name for m in t.get('materials', [])) or 'ninguno'}."
-        return "Acciones: set_topic, add_material, plan, summary, quiz, exam, flashcards, oral_quiz, list, status."
+            last = (t.get("progress") or [{}])[-1]
+            return (_describe(t) + f". Materiales y cuadernos: {', '.join(p.name for p in _sources(t)) or 'ninguno'}."
+                    + (f" Último resultado: {last.get('score')} (flojo en: {last.get('weak') or '—'})." if last.get("score") else ""))
+        if act == "report":
+            r = make_report(st, t, a)
+            _save(st)
+            return r
+        return "Acciones: set_topic, add_material, plan, summary, quiz, exam, flashcards, oral_quiz, report, notebooks, set_chat, open_chat, list, status."
     except Exception as e:
         return f"No he podido prepararlo: {e}"
 
@@ -406,12 +599,22 @@ STUDY_DECLARATION = {
         "set_topic (subject, topic, level e.g. '2º Bachillerato', 'universidad 1º', exam_date YYYY-MM-DD) when they say what they "
         "study; add_material (file name) when they mention notes/temario/PDF/slides/photos; plan (study plan until the exam); "
         "summary (professional summary); quiz (interactive test in Edge); exam (printable mock exam with answer key); "
-        "flashcards (cards + Anki); oral_quiz (question bank for YOU to ask aloud one by one and correct); list; status. "
+        "flashcards (cards + Anki); oral_quiz (question bank for YOU to ask aloud one by one and correct); "
+        "report (after an oral quiz, or when they ask to send their progress/results to their study chat: pass score, weak, failed, strong — "
+        "it copies a report and opens their Claude study chat to paste it); notebooks (list the notebooks in Documentos\\ZAR\\Cuadernos; "
+        "open=true opens the folder); set_chat (url = link of their Claude study chat); open_chat; list; status. "
+        "Notebooks in the Cuadernos folder are used AUTOMATICALLY for the matching subject — no need to add them. "
         "ALWAYS use this tool for exams, tests, questions, plans, summaries or flashcards about a study topic — never improvise questions."),
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | quiz | exam | flashcards | oral_quiz | list | status"},
+            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
+            "url": {"type": "STRING", "description": "Link of the study chat (set_chat)"},
+            "score": {"type": "STRING", "description": "report: result, e.g. '6/10'"},
+            "weak": {"type": "STRING", "description": "report: parts of the topic they got wrong"},
+            "failed": {"type": "STRING", "description": "report: failed questions with the right answer, separated by ';'"},
+            "strong": {"type": "STRING", "description": "report: what they already master"},
+            "open": {"type": "BOOLEAN"},
             "topic": {"type": "STRING", "description": "Topic (e.g. 'La Segunda República', 'Derivadas', 'Contract law: formation'). Empty = current topic"},
             "subject": {"type": "STRING"}, "level": {"type": "STRING"}, "exam_date": {"type": "STRING", "description": "YYYY-MM-DD"},
             "file": {"type": "STRING", "description": "Name of the notes file (add_material)"},
