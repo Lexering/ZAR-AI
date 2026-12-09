@@ -45,6 +45,17 @@ def _state() -> dict:
 
 
 def _save(st: dict):
+    for tt in (st.get("topics") or {}).values():     # the current story is also kept in the topic's library of stories
+        cur = tt.get("story")
+        if cur and cur.get("file"):
+            lib = tt.setdefault("stories", [])
+            for k, x in enumerate(lib):
+                if x.get("file") == cur["file"]:
+                    lib[k] = cur
+                    break
+            else:
+                lib.append(cur)
+            tt["stories"] = lib[-12:]
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps(st, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -478,12 +489,76 @@ def _story_chapters(t: dict, outline: dict, a: int, b: int, style: str, en: bool
     return res
 
 
-def make_story(t: dict, scope: str = "", style: str = "", narrate: bool = True, lang: str = "es") -> str:
+def _find_story(t: dict, scope: str, style: str):
+    """A story already made for this topic (same part of the material) — reused instead of generating it again."""
+    lib = [x for x in (t.get("stories") or []) if x.get("chapters")]
+    if t.get("story") and t["story"].get("chapters") and all(x.get("file") != t["story"].get("file") for x in lib):
+        lib.append(t["story"])
+    if not lib:
+        return None
+    want = _words(scope)
+    best, score = None, -1.0
+    for x in lib:
+        have = _words(x.get("scope", ""))
+        if not want and not have:
+            sc = 1.0
+        elif not want:
+            sc = 0.5                                   # no part given: the latest story of the topic will do
+        else:
+            sc = len(want & have) / max(1, len(want | have))
+        if style and x.get("style") and _story_how(style) != _story_how(x.get("style", "")):
+            sc -= 0.5
+        if sc >= score:
+            best, score = x, sc
+    return best if score >= 0.5 else None
+
+
+def _reuse_story(t: dict, sto: dict, scope: str, style: str, narrate: bool, lang: str) -> str:
+    en = lang == "en"
+    chs = sto.get("chapters") or []
+    j = {"title_es": sto.get("title", ""), "title_en": sto.get("title", ""), "intro_es": sto.get("intro_es", ""),
+         "intro_en": sto.get("intro_en", ""), "chapters": chs, "_lang": sto.get("lang", "es")}
+    p = Path(sto.get("file") or "")
+    if not p.exists():                                  # the page was deleted: rebuild it from memory
+        p = documents.unique_path(_folder(t), f"historia_{date.today():%Y-%m-%d}", ".html")
+        sto["file"] = str(p)
+    p.write_text(_story_page(t, j, sto.get("scope", scope)), encoding="utf-8")
+    _open(p)
+    last = int(sto.get("i", 0))
+    sto["speak_lang"] = lang
+    t["story"] = sto
+    st = _state()
+    st["topics"][t["name"]] = t
+    _save(st)
+    unfinished = any(not (c.get("story_es") or c.get("story_en")) for c in chs)
+    need_lang = any(not c.get("story" + ("_en" if en else "_es")) for c in chs)
+    if unfinished or need_lang:
+        import threading
+        prim_en = sto.get("lang") == "en"
+        threading.Thread(target=_finish_story, args=(dict(t), j, {"chapters": chs}, sto.get("scope", scope), p,
+                                                     sto.get("style", style), prim_en), daemon=True, name="zar-story-rest").start()
+    head = (f"Ya tenías esta historia guardada ({len(chs)} capítulos): la he abierto en Edge sin generarla de nuevo"
+            + (f" y la estoy pasando al {'inglés' if en else 'español'}" if need_lang else "") + ". ")
+    if last > 0:
+        head += (f"La última vez ibais por el capítulo {last + 1}: pregúntale si sigue desde ahí (study action=story_chapter "
+                 f"chapter={last + 1}) o empieza desde el principio. ")
+        if narrate:
+            return head
+    if not narrate:
+        return head
+    return head + _narrate(t, 0, lang, intro=True)
+
+
+def make_story(t: dict, scope: str = "", style: str = "", narrate: bool = True, lang: str = "es", regenerate: bool = False) -> str:
     """The material told as an engaging story, in parts: first the outline and the first chapters (so ZAR starts telling it
     quickly), the rest is written in the background while it tells it; then the other language."""
     en = str(lang or "").lower().startswith(("en", "ing")) or _is_en(t)
     lang = "en" if en else "es"
     sfx = "_en" if en else "_es"
+    if not regenerate:
+        old = _find_story(t, scope, style)
+        if old:
+            return _reuse_story(t, old, scope, style, narrate, lang)
     otask = (f"Vas a contar {('esta parte del material: ' + scope) if scope else 'todo el material del tema'} como una historia por capítulos. "
              "Primero haz SOLO el ÍNDICE: un capítulo por cada lecture/apartado del material, en orden, sin saltarte ninguno entre el inicio y el "
              "final indicados (normalmente 8–20 capítulos). Para cada capítulo, en «covers», enumera con precisión qué apartados, conceptos, "
@@ -501,7 +576,8 @@ def make_story(t: dict, scope: str = "", style: str = "", narrate: bool = True, 
     j = {"title" + sfx: outline.get("title" + sfx, ""), "intro" + sfx: outline.get("intro" + sfx, ""), "chapters": chs, "_lang": lang}
     title = j.get("title_es") or j.get("title_en") or f"La historia de {t['name']}"
     p = _write(t, "historia", title, _story_page(t, j, scope))
-    t["story"] = {"chapters": chs, "i": 0, "title": title, "file": str(p), "style": style, "lang": lang,
+    t["story"] = {"chapters": chs, "i": 0, "title": title, "file": str(p), "style": style, "lang": lang, "scope": scope,
+                  "created": datetime.now().isoformat(timespec="minutes"),
                   "intro_es": j.get("intro_es", ""), "intro_en": j.get("intro_en", ""), "total": len(chs)}
     st = _state()
     st["topics"][t["name"]] = t
@@ -522,13 +598,20 @@ def _finish_story(t: dict, j: dict, outline: dict, scope: str, path: Path, style
     def publish():
         st = _state()
         tt = _topic(st, t["name"])
-        if tt is not None and tt.get("story") and tt["story"].get("file") == str(path):
-            tt["story"]["chapters"] = chs
-            path.write_text(_story_page(tt, j, scope), encoding="utf-8")
-            _save(st)
+        if tt is None:
+            return
+        for x in ([tt.get("story")] if tt.get("story") else []) + (tt.get("stories") or []):
+            if x and x.get("file") == str(path):
+                x["chapters"] = chs
+                x["complete"] = all(c.get("story_es") or c.get("story_en") for c in chs)
+        path.write_text(_story_page(tt, j, scope), encoding="utf-8")
+        _save(st)
     try:
-        for a in range(STORY_BATCH, len(chs), STORY_BATCH):
+        missing = [k for k, c in enumerate(chs) if not (c.get("story_es") or c.get("story_en"))]
+        while missing:
+            a = missing[0]
             b = min(a + STORY_BATCH, len(chs))
+            missing = [k for k in missing if k >= b]
             try:
                 part = _story_chapters(t, outline, a, b, style, en)
             except Exception as e:
@@ -660,7 +743,7 @@ def _narrate(t: dict, i: int, lang: str = "", intro: bool = False) -> str:
     i = max(0, i)
     sto["i"] = i
     c = chs[i]
-    en = str(lang or sto.get("lang") or "es").lower().startswith(("en", "ing"))
+    en = str(lang or sto.get("speak_lang") or sto.get("lang") or "es").lower().startswith(("en", "ing"))
     _ensure_lang(c, "_en" if en else "_es")
     text = c.get("story_en" if en else "story_es") or c.get("story_es") or c.get("story_en") or ""
     keys = c.get("keys_en" if en else "keys_es") or []
@@ -942,7 +1025,15 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
         newly = import_downloads()
     except Exception:
         newly = []
-    if act in _HEAVY and speak is not None:
+    cached = False
+    if act in ("story", "historia") and not a.get("regenerate"):
+        try:                                        # a saved story opens at once: no need to work in the background
+            st0 = _state()
+            t0 = _topic(st0, a.get("topic") or "")
+            cached = bool(t0 and _find_story(t0, a.get("scope") or a.get("focus", ""), a.get("style", "")))
+        except Exception:
+            cached = False
+    if act in _HEAVY and speak is not None and not cached:
         # long jobs run in the background: the voice chat never waits (or loses the result if the connection renews)
         import threading
         import time as _t
@@ -1075,13 +1166,14 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
         if act in ("story", "historia"):
             narr = a.get("read_aloud", True) is not False
             args = (t, a.get("scope") or a.get("focus", ""), a.get("style", ""))
-            if speak is None:
-                return make_story(*args, narrate=narr, lang=a.get("lang") or "es")
+            regen = bool(a.get("regenerate"))
+            if speak is None or (not regen and _find_story(t, args[1], args[2])):
+                return make_story(*args, narrate=narr, lang=a.get("lang") or "es", regenerate=regen)
             import threading
 
             def work():
                 try:
-                    r = make_story(*args, narrate=narr, lang=a.get("lang") or "es")
+                    r = make_story(*args, narrate=narr, lang=a.get("lang") or "es", regenerate=regen)
                     speak("[SISTEMA — la historia que pidió el usuario ya está lista] " + r)
                 except Exception as e:
                     speak(f"[SISTEMA] No se pudo preparar la historia: {e}. Díselo al usuario en una frase.")
@@ -1095,7 +1187,7 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
                 return "No hay ninguna historia empezada. Ofrece contarle el cuaderno como una historia."
             i = min(int(sto.get("i", 0)), len(chs) - 1)
             c = chs[i]
-            en_ = str(a.get("lang") or sto.get("lang") or "es").lower().startswith(("en", "ing"))
+            en_ = str(a.get("lang") or sto.get("speak_lang") or sto.get("lang") or "es").lower().startswith(("en", "ing"))
             ref_key = "story_en" if en_ else "story_es"
             _ensure_lang(c, "_en" if en_ else "_es")
             heard = (LAST_HEARD or "").strip()
@@ -1185,6 +1277,7 @@ STUDY_DECLARATION = {
             "scope": {"type": "STRING", "description": "Range of the material to cover, in the student's words (e.g. 'desde el inicio hasta Institutional Writers II')"},
             "style": {"type": "STRING", "description": "story: extra style wishes"},
             "read_aloud": {"type": "BOOLEAN", "description": "story: false = only open it in Edge, don't narrate"},
+            "regenerate": {"type": "BOOLEAN", "description": "story: true ONLY if the user explicitly asks for a NEW / different version (otherwise the saved one is reused)"},
             "chapter": {"type": "INTEGER", "description": "story_chapter: chapter number to tell"},
             "lang": {"type": "STRING", "description": "Language of what you create: en (English) | es (Spanish). ALWAYS pass en when the user asks for it in English (exam, test, summary, plan, flashcards, story). On set_topic it becomes the default for that topic."},
             "types": {"type": "STRING", "description": "Question types wanted (test, desarrollo, problemas…)"},
