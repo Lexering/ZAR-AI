@@ -241,7 +241,7 @@ def _sample_system():
     last_net = psutil.net_io_counters()
     last_t = time.time()
     while True:
-        time.sleep(1.0)
+        time.sleep(3.0)                     # every 3 s is plenty (less CPU)
         try:
             now = time.time()
             net = psutil.net_io_counters()

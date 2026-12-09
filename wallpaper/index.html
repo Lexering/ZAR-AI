@@ -339,12 +339,12 @@
   let W = 0, H = 0, pts = [];
   function resize() {
     W = cv.width = innerWidth * devicePixelRatio; H = cv.height = innerHeight * devicePixelRatio;
-    const n = Math.round((innerWidth * innerHeight) / 26000);
+    const n = Math.min(60, Math.round((innerWidth * innerHeight) / 40000));
     pts = Array.from({ length: n }, () => ({ x: Math.random() * W, y: Math.random() * H, vx: (Math.random() - .5) * .18, vy: (Math.random() - .5) * .18, r: Math.random() * 1.4 + .4 }));
   }
   addEventListener("resize", resize); resize();
   let energy = 0;
-  function drawBg() {
+  function drawBg(k = 1) {
     cx.clearRect(0, 0, W, H);
     const g = cx.createRadialGradient(W / 2, H * .45, 0, W / 2, H * .45, Math.max(W, H) * .7);
     g.addColorStop(0, "rgba(70,30,45,.55)"); g.addColorStop(.5, "rgba(28,14,22,.4)"); g.addColorStop(1, "rgba(18,10,16,0)");
@@ -357,7 +357,7 @@
     // particles + links
     const link = 120 * devicePixelRatio;
     for (const p of pts) {
-      p.x += p.vx * (1 + energy * 4); p.y += p.vy * (1 + energy * 4);
+      p.x += p.vx * k * (1 + energy * 4); p.y += p.vy * k * (1 + energy * 4);
       if (p.x < 0 || p.x > W) p.vx *= -1; if (p.y < 0 || p.y > H) p.vy *= -1;
     }
     for (let i = 0; i < pts.length; i++) {
@@ -380,11 +380,11 @@
     ticks.appendChild(l);
   }
   let live = { state: "OFFLINE", level_out: 0, level_in: 0, log: [] }, rot = 0;
-  function drawCore(tms) {
+  function drawCore(tms, k = 1) {
     const lvl = Math.min(1, Math.max(live.level_out || 0, (live.level_in || 0) * .7) * 3.2);
-    energy += (lvl - energy) * .15;
+    energy += (lvl - energy) * Math.min(1, .15 * k);
     const st = live.state;
-    rot += st === "THINKING" ? 2.6 : st === "SPEAKING" ? 1.2 : .35;
+    rot += (st === "THINKING" ? 2.6 : st === "SPEAKING" ? 1.2 : .35) * k;
     $("ring1").setAttribute("transform", `rotate(${rot})`);
     $("ring2").setAttribute("transform", `rotate(${-rot * .6})`);
     $("halo").setAttribute("r", 100 + energy * 22);
@@ -400,7 +400,16 @@
     $("wave").setAttribute("stroke", st === "MUTED" ? "#ff6b81" : st === "THINKING" ? "#a98bff" : "#ecbea9");
   }
   let bgOn = true;
-  function frame(tms) { if (bgOn) drawBg(); drawCore(tms); requestAnimationFrame(frame); }
+  // Less heat: ~24 fps while ZAR talks/thinks, ~8 fps when idle, nothing when the wallpaper is hidden
+  let lastF = 0;
+  function frame(tms) {
+    requestAnimationFrame(frame);
+    if (document.hidden) return;
+    const busy = live.state === "SPEAKING" || live.state === "THINKING" || live.state === "LISTENING";
+    if (tms - lastF < (busy ? 42 : 125)) return;
+    const k = Math.min(4, (tms - lastF) / 16.7); lastF = tms;
+    if (bgOn) drawBg(k); drawCore(tms, k);
+  }
   requestAnimationFrame(frame);
 
   // ───────── state polling ─────────
@@ -432,7 +441,10 @@
     }
     if (live.weather_changed && live.weather_changed !== weatherStamp) { weatherStamp = live.weather_changed; loadWeather(true); }
   }
-  setInterval(poll, 150); poll();
+  (function pollLoop() {
+    const busy = live.state === "SPEAKING" || live.state === "THINKING" || live.state === "LISTENING";
+    poll().finally(() => setTimeout(pollLoop, document.hidden ? 2000 : busy ? 200 : 600));
+  })();
 
   // ───────── clock / greeting ─────────
   function tick() {

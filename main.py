@@ -1,5 +1,8 @@
 import os
 import sys as _sys
+# Less heat: numpy/BLAS and the speech models use at most 2 CPU cores instead of all of them (no busy-spinning threads)
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "OMP_WAIT_POLICY"):
+    os.environ.setdefault(_v, "PASSIVE" if _v == "OMP_WAIT_POLICY" else "2")
 from pathlib import Path as _Path
 try:
     from actions.owner_profile import OWNER
@@ -2491,7 +2494,16 @@ class JarvisLive:
                     keep = int(WAKE_PREROLL_S * SEND_SAMPLE_RATE / CHUNK_SIZE)
                     if len(self._ring) > keep:
                         del self._ring[:-keep]
-                    wake.feed(indata.copy())
+                    # Only wake the local recogniser when there is sound: in silence it was decoding non-stop (CPU + heat)
+                    rw = float(np.sqrt(np.mean(indata[:, 0].astype(np.float32) ** 2)))
+                    if rw > max(self._noise_rms * 2.5, 90.0):
+                        if getattr(self, "_wake_hot", 0) <= 0:
+                            for prev in self._ring[-4:-1]:          # the start of the word (~0.2 s before)
+                                wake.feed(np.frombuffer(prev, dtype=np.int16).reshape(-1, 1))
+                        self._wake_hot = 25                         # keep listening ~1.5 s after the sound stops
+                    if getattr(self, "_wake_hot", 0) > 0:
+                        self._wake_hot -= 1
+                        wake.feed(indata.copy())
                     return
                 rms_now = float(np.sqrt(np.mean(indata[:, 0].astype(np.float32) ** 2)))
                 if rms_now > 900:                            # sigues hablando: seguir atento
@@ -2524,7 +2536,9 @@ class JarvisLive:
                 try:
                     smp = (raw_in if MIC_AUTO_GAIN else indata)[:, 0].astype(np.float32)
                     lv = float(np.sqrt(np.mean(smp * smp))) if smp.size else 0.0
-                    self._talk_q.put_nowait((indata[:, 0].astype(np.int16).tobytes(), lv))
+                    if lv > 25.0 or getattr(self, "_talk_hot", 0) > 0:     # don't decode pure silence (CPU)
+                        self._talk_hot = 20 if lv > 25.0 else self._talk_hot - 1
+                        self._talk_q.put_nowait((indata[:, 0].astype(np.int16).tobytes(), lv))
                 except Exception:
                     pass
 

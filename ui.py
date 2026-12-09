@@ -90,6 +90,8 @@ class _SysMetrics:
         self._last_net = psutil.net_io_counters()
         self._last_net_t = time.time()
         self._running = True
+        self._gpu_ok = self._tmp_ok = True
+        self._ps_fail = 0
         t = threading.Thread(target=self._loop, daemon=True)
         t.start()
 
@@ -99,7 +101,7 @@ class _SysMetrics:
                 self._update()
             except Exception:
                 pass
-            time.sleep(1.5)
+            time.sleep(3.0)
 
     def _update(self):
         cpu = psutil.cpu_percent(interval=None)
@@ -115,8 +117,10 @@ class _SysMetrics:
             net = 0.0
         self._last_net   = nc
         self._last_net_t = now
-        gpu = self._get_gpu()
-        tmp = self._get_temp()
+        # GPU and temperature need an external program: ask rarely, and never again if it doesn't work on this PC
+        n = getattr(self, "_n", 0); self._n = n + 1
+        gpu = self._get_gpu() if (self._gpu_ok and n % 5 == 0) else self.gpu
+        tmp = self._get_temp() if (self._tmp_ok and n % 10 == 0) else self.tmp
         with self._lock:
             self.cpu = cpu
             self.mem = mem
@@ -128,7 +132,8 @@ class _SysMetrics:
         try:
             r = subprocess.run(
                 ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=2
+                capture_output=True, text=True, timeout=2,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if r.returncode == 0:
                 vals = [float(v.strip()) for v in r.stdout.strip().split("\n") if v.strip()]
@@ -136,6 +141,7 @@ class _SysMetrics:
                     return sum(vals) / len(vals)
         except Exception:
             pass
+        self._gpu_ok = False                       # no NVIDIA tool here: stop launching it
         return -1.0
 
     def _get_temp(self) -> float:
@@ -157,13 +163,17 @@ class _SysMetrics:
                 r = subprocess.run(
                     ["powershell", "-Command",
                      "(Get-WmiObject MSAcpi_ThermalZoneTemperature -Namespace root/wmi).CurrentTemperature"],
-                    capture_output=True, text=True, timeout=3
+                    capture_output=True, text=True, timeout=3,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if r.returncode == 0 and r.stdout.strip():
                     raw = float(r.stdout.strip().split("\n")[0])
                     return (raw / 10.0) - 273.15
             except Exception:
                 pass
+            self._ps_fail += 1
+            if self._ps_fail >= 2:                 # usually needs admin rights: stop opening PowerShell
+                self._tmp_ok = False
         return -1.0
 
     def snapshot(self) -> dict:
@@ -172,6 +182,10 @@ class _SysMetrics:
 
 
 _metrics = _SysMetrics()
+
+
+FACE_FRAME_MS = 50      # face animation while ZAR talks (~20 fps; it was 60)
+FACE_IDLE_MS  = 100     # when ZAR is quiet (~10 fps)
 
 
 class HudCanvas(QWidget):
@@ -199,8 +213,9 @@ class HudCanvas(QWidget):
         self._face_px: QPixmap | None = None
         self._load_face(face_path)
         self._tmr = QTimer(self)
-        self._tmr.timeout.connect(self._step)
-        self._tmr.start(16)
+        self._tmr.timeout.connect(self._frame)
+        self._tmr.start(FACE_FRAME_MS)
+        self._fms = FACE_FRAME_MS
 
     def _load_face(self, path: str):
         try:
@@ -218,6 +233,18 @@ class HudCanvas(QWidget):
             self._face_px = px
         except Exception:
             self._face_px = None
+
+    def _frame(self):
+        """Fewer frames per second (and none when the window is hidden/minimised): same animation, much less CPU."""
+        win = self.window()
+        if not self.isVisible() or (win is not None and win.isMinimized()):
+            return
+        want = FACE_FRAME_MS if self.speaking else FACE_IDLE_MS
+        if want != self._fms:
+            self._fms = want
+            self._tmr.setInterval(want)
+        for _ in range(max(1, round(self._fms / 16))):     # advance the motion as if it ran at 60 fps
+            self._step()
 
     def _step(self):
         self._tick += 1
@@ -492,11 +519,11 @@ class LogWidget(QTextEdit):
         elif tl.startswith("file:"):            self._tag = "file"
         elif "err" in tl:                       self._tag = "err"
         else:                                   self._tag = "sys"
-        self._tmr.start(6)
+        self._tmr.start(25)
 
     def _step(self):
         if self._pos < len(self._text):
-            ch  = self._text[self._pos]
+            ch  = self._text[self._pos:self._pos + 6]          # 6 letters per tick instead of 1 every 6 ms
             cur = self.textCursor()
             fmt = cur.charFormat()
             col = {
@@ -511,7 +538,7 @@ class LogWidget(QTextEdit):
             cur.insertText(ch, fmt)
             self.setTextCursor(cur)
             self.ensureCursorVisible()
-            self._pos += 1
+            self._pos += len(ch)
         else:
             self._tmr.stop()
             cur = self.textCursor()
@@ -577,6 +604,8 @@ class FileDropZone(QWidget):
         layout.addWidget(self._canvas)
 
     def _animate(self):
+        if not (self._hovering or self._drag_over) or not self.isVisible():
+            return                                  # nothing moving: don't repaint (CPU)
         self._dash_offset = (self._dash_offset + 0.8) % 20
         self._canvas.update()
 
