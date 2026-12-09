@@ -1624,6 +1624,7 @@ class JarvisLive:
         self._hold_watch   = 0.0
         self._vlog_t       = 0.0
         self._drop_old     = False
+        self._talk_ready   = False
         self._turn_rx = 0             # bytes of voice received / played in the current answer
         self._turn_play = 0
         self._turn_text = ""          # what ZAR is saying in the current answer (transcript so far)
@@ -2541,6 +2542,11 @@ class JarvisLive:
             else:
                 threshold = max(BARGE_IN_MIN_RMS * (1.6 if warm else 0.8),
                                 self._echo_gain * out_now * BARGE_IN_VOICE_RATIO + self._bg_rms * 2.0)
+            if self._echo_gain * out_now < 60 and self._bg_rms < 60:
+                # Windows / the sound card already removes ZAR's own voice from the mic (the mic reads ~0 while it talks):
+                # then any real voice is you, even if you speak softly → threshold from YOUR normal voice level
+                threshold = max(80.0, self._bg_rms * 4.0, min(self._speech_rms * 0.3, 600.0))
+            self._vmax = max(getattr(self, "_vmax", 0.0), rms)
 
             if rms > threshold:
                 self._loud_frames += 1
@@ -2567,8 +2573,9 @@ class JarvisLive:
                     self._bg_rms = 0.95 * self._bg_rms + 0.05 * rms
                 if now - self._vlog_t > 4:              # diagnostics while ZAR talks (memory/voice_log.txt)
                     self._vlog_t = now
-                    self._vlog(f"hablando: micro {rms:.0f} · eco estimado {self._echo_gain * out_now:.0f} · umbral {threshold:.0f} · "
-                               f"ganancia eco {self._echo_gain:.2f}")
+                    self._vlog(f"hablando: micro máx {self._vmax:.0f} · fondo {self._bg_rms:.0f} · eco estimado {self._echo_gain * out_now:.0f} · "
+                               f"umbral {threshold:.0f} · tu voz normal {self._speech_rms:.0f} · detector {'sí' if self._talk_ready else 'no'}")
+                    self._vmax = 0.0
 
         try:
             with sd.InputStream(
@@ -2611,11 +2618,21 @@ class JarvisLive:
             if rec is None:
                 w = self._wake
                 mdl = getattr(getattr(w, "spotter", None), "model", None) if w is not None else None
+                if mdl is None and (w is None or getattr(w, "failed", False)) and not getattr(self, "_own_model_tried", False):
+                    self._own_model_tried = True
+                    try:
+                        import vosk
+                        vosk.SetLogLevel(-1)
+                        self._own_vosk = vosk.Model(lang="es")
+                    except Exception as e:
+                        self._vlog(f"detector por palabras NO disponible: {e}")
+                mdl = mdl or getattr(self, "_own_vosk", None)
                 if mdl is None:
                     continue
                 try:
                     import vosk
                     rec = vosk.KaldiRecognizer(mdl, SEND_SAMPLE_RATE)
+                    self._talk_ready = True
                     self._vlog("detector por palabras listo")
                 except Exception as e:
                     self._vlog(f"detector por palabras NO disponible: {e}")

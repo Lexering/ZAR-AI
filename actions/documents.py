@@ -20,7 +20,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-TEXT_MODELS = ["gemini-2.5-flash", "gemini-flash-latest"]   # se prueba en orden
+TEXT_MODELS = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-flash-latest"]   # se prueba en orden
 SUMMARY_MAX_SPOKEN = 900                                     # caracteres que se devuelven para decir en voz alta
 DOC_EXTS = {".pdf", ".docx", ".txt", ".md", ".pptx", ".rtf", ".csv", ".xlsx", ".odt", ".html", ".json",
             ".jpg", ".jpeg", ".png", ".webp", ".heic"}

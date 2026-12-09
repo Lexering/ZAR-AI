@@ -31,7 +31,7 @@ CHISME = ("como un CAPÍTULO DE REALITY SHOW tipo «La isla de las tentaciones»
           "«¡fuertísimo!», «tía, no te vas a creer lo que pasó…», «y aquí viene lo fuerte…», «espérate, que esto se pone bueno…», "
           "con reacciones, drama y humor, tuteando y con mucho ritmo, pero con TODOS los datos exactos del temario (fechas, "
           "artículos, secciones, casos y quién ganó), sin inventar nada jurídico")
-STUDY_MODELS = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-pro"]   # fast first (Pro's free quota is tiny)
+STUDY_MODELS = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-3.8-flash", "gemini-flash-latest"]   # retried once: JSON sometimes comes back broken
 STATE_FILE = documents._base_dir() / "memory" / "study.json"
 
 
@@ -193,7 +193,11 @@ def _generate(t: dict, task: str) -> dict:
     for model in STUDY_MODELS:
         try:
             r = client.models.generate_content(model=model, contents=contents, config=cfg)
-            return documents._parse_json(r.text or "{}")
+            txt = r.text or "{}"
+            try:
+                return documents._parse_json(txt)
+            except Exception:
+                return _repair_json(txt)
         except Exception as e:
             last = e
             _log(f"{model} no pudo ({str(e)[:300]})")
@@ -404,6 +408,24 @@ def _translate_story(topic: str, j: dict, scope: str, path: Path):
         _log("historia: versión en inglés añadida")
     except Exception as e:
         _log(f"traducción falló: {e}")
+
+
+def _repair_json(txt: str) -> dict:
+    """Gemini sometimes returns JSON with a stray quote or cut at the end: try to rescue it before giving up."""
+    t = txt.strip().strip("`")
+    t = t[t.find("{"):] if "{" in t else t
+    for cut in range(0, 4000, 1):
+        cand = t if cut == 0 else t[:-cut]
+        if not cand:
+            break
+        for tail in ("", "}", "]}", "\"}]}", "\"]}]}", "\"}]}]}", "}]}"):
+            try:
+                return json.loads(cand + tail)
+            except Exception:
+                pass
+        if cut > 60 and cut % 200:
+            continue
+    raise ValueError("JSON roto")
 
 
 def _log(msg: str):
