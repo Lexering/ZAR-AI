@@ -251,7 +251,11 @@ def _generate(t: dict, task: str) -> dict:
     cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4, max_output_tokens=60000,
                                       http_options=types.HttpOptions(timeout=420_000))
     last = None
-    for model in STUDY_MODELS:
+    import time as _t
+    tried_busy = set()
+    queue_ = list(STUDY_MODELS)
+    while queue_:
+        model = queue_.pop(0)
         try:
             r = client.models.generate_content(model=model, contents=contents, config=cfg)
             txt = r.text or "{}"
@@ -260,6 +264,12 @@ def _generate(t: dict, task: str) -> dict:
             except Exception:
                 return _repair_json(txt)
         except Exception as e:
+            if any(k in str(e) for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded")) and model not in tried_busy:
+                tried_busy.add(model)          # Google is busy for a moment: wait and try the same model once more
+                _log(f"{model} saturado, reintento en 6 s")
+                _t.sleep(6)
+                queue_.insert(0, model)
+                continue
             last = e
             _log(f"{model} no pudo ({str(e)[:300]})")
     raise RuntimeError(f"Gemini no respondió: {last}")
