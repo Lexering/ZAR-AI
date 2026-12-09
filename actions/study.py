@@ -180,7 +180,7 @@ def _generate(t: dict, task: str) -> dict:
                "sin salirte del tema. ")
             + f"Escribe en {lang}. Nada de contenido superficial ni de relleno: calidad de profesor de verdad.\n\n")
     contents = parts + [head + task]
-    cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4)
+    cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4, max_output_tokens=60000)
     last = None
     for model in STUDY_MODELS:
         try:
@@ -288,6 +288,52 @@ Devuelve SOLO JSON:
     first = (j.get("sessions") or [{}])[0]
     return (f"Plan de {len(j.get('sessions') or [])} sesiones creado y abierto en Edge ({p.name}). "
             f"Hoy toca: {first.get('focus', '')}.")
+
+
+STORY_CSS = """
+.lang{position:sticky;top:0;background:var(--bg);padding:10px 0;z-index:3;display:flex;gap:6px}
+.lang button{border:1px solid var(--acc);background:#fff;color:var(--acc);border-radius:99px;padding:6px 16px;font:inherit;cursor:pointer}
+.lang button.on{background:var(--acc);color:#fff}
+.ch p{font-size:17px;line-height:1.75;margin:0 0 14px}.ch .keys{font-size:14px;color:var(--soft)}
+body.en .es,body.es .en{display:none}
+"""
+
+
+def make_story(t: dict, scope: str = "", style: str = "") -> str:
+    """The material told as an engaging story, complete, in Spanish AND English (button to switch)."""
+    task = f"""Cuenta {('esta parte del material: ' + scope) if scope else 'todo el material del tema'} COMPLETA, en orden, como una HISTORIA
+interesante y fácil de recordar (como un buen narrador o un profesor que engancha): personajes, fechas, conflictos, giros, causas y consecuencias.
+No te saltes nada importante: cada apartado del material entre el inicio y el final indicados debe aparecer, con sus conceptos, artículos,
+secciones de leyes, casos (hechos, decisión y por qué), autores y fechas EXACTOS como aparecen en el material. Nada inventado.
+{('Estilo pedido: ' + style + '. ') if style else ''}Mantén los términos técnicos originales (en inglés si el material los usa) también en la versión española.
+Escribe DOS versiones completas y equivalentes: español e inglés.
+Divide la historia en capítulos (uno por cada lecture/apartado del material). Al final de cada capítulo, 3-6 "claves para el examen".
+Devuelve SOLO JSON:
+{{"title_es":"...","title_en":"...","intro_es":"...","intro_en":"...",
+ "chapters":[{{"title_es":"...","title_en":"...","story_es":"párrafos separados por \\n\\n","story_en":"paragraphs separated by \\n\\n",
+   "keys_es":["..."],"keys_en":["..."]}}],
+ "epilogue_es":"...","epilogue_en":"...","spoken":"2 frases para decir en voz alta al entregarla (en español)"}}"""
+    j = _generate(t, task)
+
+    def paras(txt):
+        return "".join(f"<p>{_e(x.strip())}</p>" for x in str(txt or "").split("\n") if x.strip())
+    body = ("<div class='lang noprint'><button id='bes' class='on'>Español</button><button id='ben'>English</button></div>"
+            f"<div class='box'><span class='es'>{_e(j.get('intro_es'))}</span><span class='en'>{_e(j.get('intro_en'))}</span></div>")
+    for i, c in enumerate(j.get("chapters") or [], 1):
+        body += (f"<div class='ch'><h2><span class='es'>{i}. {_e(c.get('title_es'))}</span><span class='en'>{i}. {_e(c.get('title_en'))}</span></h2>"
+                 f"<div class='es'>{paras(c.get('story_es'))}<div class='box keys'><b>Claves para el examen</b>{_lis(c.get('keys_es'))}</div></div>"
+                 f"<div class='en'>{paras(c.get('story_en'))}<div class='box keys'><b>Exam keys</b>{_lis(c.get('keys_en'))}</div></div></div>")
+    if j.get("epilogue_es") or j.get("epilogue_en"):
+        body += (f"<h2><span class='es'>Epílogo</span><span class='en'>Epilogue</span></h2>"
+                 f"<div class='es'>{paras(j.get('epilogue_es'))}</div><div class='en'>{paras(j.get('epilogue_en'))}</div>")
+    script = ("document.body.classList.add('es');"
+              "bes.onclick=()=>{document.body.className='es';bes.classList.add('on');ben.classList.remove('on')};"
+              "ben.onclick=()=>{document.body.className='en';ben.classList.add('on');bes.classList.remove('on')};")
+    title = j.get("title_es") or f"La historia de {t['name']}"
+    page = _page(title, _describe(t) + (f" · {scope}" if scope else ""), body, script).replace("</style>", STORY_CSS + "</style>", 1)
+    p = _write(t, "historia", title, page)
+    return (f"Historia de {len(j.get('chapters') or [])} capítulos abierta en Edge ({p.name}), en español e inglés "
+            f"(botón arriba para cambiar). {j.get('spoken', '')}")
 
 
 def make_summary(t: dict, focus: str = "", length: str = "completo") -> str:
@@ -550,6 +596,27 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             st["current"] = t["name"]
         if t is None:
             return "Primero dime qué tema estás estudiando (asignatura, tema y curso) o usa action=set_topic."
+        if act == "add_material" and re.match(r"https?://", (a.get("file") or a.get("url") or "").strip()):
+            url = (a.get("file") or a.get("url")).strip()
+            try:
+                import urllib.request
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 ZAR"})
+                raw = urllib.request.urlopen(req, timeout=30).read(30_000_000)
+            except Exception as e:
+                return f"No pude descargar ese enlace ({e}). Descarga el cuaderno como archivo y guárdalo en la carpeta Cuadernos."
+            dest = notebook_dirs()[0] / documents.safe_name(t.get("subject") or t["name"], "tema")
+            dest.mkdir(parents=True, exist_ok=True)
+            f = documents.unique_path(dest, documents.safe_name(a.get("name") or t["name"], "cuaderno"), ".html")
+            f.write_bytes(raw)
+            if len(_html_text(f)) < 3000:
+                f.unlink(missing_ok=True)
+                return ("Ese enlace solo devuelve la página vacía de la web (el contenido se carga dentro del navegador), así que no puedo "
+                        "leerlo directamente. Pide el cuaderno como archivo HTML o PDF en tu chat de estudios, descárgalo y guárdalo en "
+                        "Documentos\\ZAR\\Cuadernos, en la carpeta de la asignatura.")
+            t["materials"].append(str(f))
+            st["topics"][t["name"]] = t
+            _save(st)
+            return f"Cuaderno descargado y añadido al tema {t['name']} ({f.name})."
         if act == "add_material":
             p = documents.find_document(a.get("file") or "")
             if not p:
@@ -570,7 +637,9 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
         if act == "plan":
             return make_plan(t, int(a.get("days") or 0), float(a.get("hours_per_day") or 0))
         if act == "summary":
-            return make_summary(t, a.get("focus", ""), a.get("length") or "completo")
+            return make_summary(t, a.get("focus", "") or a.get("scope", ""), a.get("length") or "completo")
+        if act in ("story", "historia"):
+            return make_story(t, a.get("scope") or a.get("focus", ""), a.get("style", ""))
         if act == "quiz":
             return make_quiz(t, n or 15, diff, a.get("types", ""))
         if act == "exam":
@@ -598,7 +667,8 @@ STUDY_DECLARATION = {
         "Professional study help ON THE TOPIC THE STUDENT IS STUDYING and based on THEIR OWN notes. "
         "set_topic (subject, topic, level e.g. '2º Bachillerato', 'universidad 1º', exam_date YYYY-MM-DD) when they say what they "
         "study; add_material (file name) when they mention notes/temario/PDF/slides/photos; plan (study plan until the exam); "
-        "summary (professional summary); quiz (interactive test in Edge); exam (printable mock exam with answer key); "
+        "summary (professional summary); story (tells the material — or a part of it given in scope, e.g. 'from the start up to Institutional Writers II' — "
+        "COMPLETE as an engaging story, in Spanish AND English, opened in Edge); quiz (interactive test in Edge); exam (printable mock exam with answer key); "
         "flashcards (cards + Anki); oral_quiz (question bank for YOU to ask aloud one by one and correct); "
         "report (after an oral quiz, or when they ask to send their progress/results to their study chat: pass score, weak, failed, strong — "
         "it copies a report and opens their Claude study chat to paste it); notebooks (list the notebooks in Documentos\\ZAR\\Cuadernos; "
@@ -608,7 +678,7 @@ STUDY_DECLARATION = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
+            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
             "url": {"type": "STRING", "description": "Link of the study chat (set_chat)"},
             "score": {"type": "STRING", "description": "report: result, e.g. '6/10'"},
             "weak": {"type": "STRING", "description": "report: parts of the topic they got wrong"},
@@ -622,6 +692,8 @@ STUDY_DECLARATION = {
             "difficulty": {"type": "STRING", "description": "baja | media | media-alta | alta"},
             "minutes": {"type": "INTEGER"}, "days": {"type": "INTEGER"}, "hours_per_day": {"type": "NUMBER"},
             "focus": {"type": "STRING", "description": "Part of the topic to focus on"},
+            "scope": {"type": "STRING", "description": "Range of the material to cover, in the student's words (e.g. 'desde el inicio hasta Institutional Writers II')"},
+            "style": {"type": "STRING", "description": "story: extra style wishes"},
             "types": {"type": "STRING", "description": "Question types wanted (test, desarrollo, problemas…)"},
             "notes": {"type": "STRING", "description": "Extra instructions from the student (teacher's style, what goes in the exam…)"},
         },
