@@ -24,6 +24,13 @@ from pathlib import Path
 
 from actions import documents
 
+LAST_HEARD = ""          # set by ZAR when you cut in: the last words you actually heard
+CHISME = ("como un CAPÍTULO DE REALITY SHOW tipo «La isla de las tentaciones», contado como un CHISME jugoso entre amigos: los "
+          "personajes (reinos, parlamentos, tribunales, jueces, autores, las partes de cada caso) son los concursantes; hay parejas, "
+          "alianzas, celos, traiciones, «hogueras de confrontación» (los juicios y las apelaciones), giros de guion y momentos "
+          "«¡fuertísimo!», «tía, no te vas a creer lo que pasó…», «y aquí viene lo fuerte…», «espérate, que esto se pone bueno…», "
+          "con reacciones, drama y humor, tuteando y con mucho ritmo, pero con TODOS los datos exactos del temario (fechas, "
+          "artículos, secciones, casos y quién ganó), sin inventar nada jurídico")
 STUDY_MODELS = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-flash-latest"]
 STATE_FILE = documents._base_dir() / "memory" / "study.json"
 
@@ -313,7 +320,8 @@ decisiones ni citas: las citas reales del material, literales. Está pensada par
 cada capítulo de 350–650 palabras.
 No te saltes nada importante: cada apartado del material entre el inicio y el final indicados debe aparecer, con sus conceptos, artículos,
 secciones de leyes, casos (hechos, decisión y por qué), autores y fechas EXACTOS como aparecen en el material. Nada inventado.
-{('Estilo pedido: ' + style + '. ') if style else ''}Mantén los términos técnicos originales (en inglés si el material los usa) también en la versión española.
+{('Estilo pedido: ' + style + '. ') if style else ''}Cuéntalo {CHISME if (not style or any(k in style.lower() for k in ('chisme', 'cotilleo', 'reality', 'isla'))) else 'con ese estilo'}.
+Mantén los términos técnicos originales (en inglés si el material los usa) también en la versión española.
 Escribe DOS versiones completas y equivalentes: español e inglés.
 Divide la historia en capítulos (uno por cada lecture/apartado del material). Al final de cada capítulo, 3-6 "claves para el examen".
 Devuelve SOLO JSON:
@@ -341,7 +349,7 @@ Devuelve SOLO JSON:
     page = _page(title, _describe(t) + (f" · {scope}" if scope else ""), body, script).replace("</style>", STORY_CSS + "</style>", 1)
     p = _write(t, "historia", title, page)
     chs = j.get("chapters") or []
-    t["story"] = {"chapters": chs, "i": 0, "title": title, "file": str(p), "intro_es": j.get("intro_es", ""), "intro_en": j.get("intro_en", "")}
+    t["story"] = {"chapters": chs, "i": 0, "title": title, "file": str(p), "style": style, "intro_es": j.get("intro_es", ""), "intro_en": j.get("intro_en", "")}
     st = _state()
     st["topics"][t["name"]] = t
     _save(st)
@@ -366,12 +374,16 @@ def _narrate(t: dict, i: int, lang: str = "es", intro: bool = False) -> str:
     text = c.get("story_en" if en else "story_es") or c.get("story_es") or ""
     keys = c.get("keys_en" if en else "keys_es") or []
     pre = (sto.get("intro_en" if en else "intro_es") or "") if intro and i == 0 else ""
+    sty = sto.get("style") or ""
+    how = CHISME if (not sty or any(k in sty.lower() for k in ("chisme", "cotilleo", "reality", "isla"))) else sty
     return (f"NARRA AHORA EN VOZ ALTA el capítulo {i + 1} de {len(chs)} ({c.get('title_en' if en else 'title_es', '')}) "
-            f"{'en inglés' if en else 'en español'}, como un narrador de pódcast que engancha: con emoción, ritmo y pausas, "
-            "sin decir que estás leyendo, sin saltarte datos (fechas, artículos, casos, nombres exactos) y sin añadir nada inventado. "
-            "Al terminar di en una frase las claves del capítulo y pregunta si sigue con el siguiente; si dice que sí "
-            "(o «sigue», «continúa»), llama a study action=story_next. Si te interrumpe con una pregunta, respóndela y luego "
-            "ofrece seguir donde ibas.\n\n"
+            f"{'en inglés' if en else 'en español'}, {how}. Sin decir que estás leyendo, sin saltarte datos (fechas, artículos, "
+            "casos, nombres exactos) y sin inventar nada. "
+            "ÓRDENES MIENTRAS CUENTAS: «pausa/espera/para» → di solo «vale, en pausa» y espera callado; «sigue/continúa» → "
+            "study action=story_resume; «repite lo último / ¿qué has dicho?» → study action=story_back; una PREGUNTA sobre el tema "
+            "→ respóndela clara y brevemente con el material y después llama tú mismo a study action=story_resume para seguir; "
+            "«siguiente capítulo» → story_next; «capítulo N» → story_chapter. "
+            "Al terminar el capítulo di en una frase las claves y pregunta si sigues; si dice que sí → study action=story_next.\n\n"
             + (f"[INTRO] {pre}\n\n" if pre else "")
             + f"[CAPÍTULO {i + 1}] {text}\n\n[CLAVES] " + " · ".join(keys))
 
@@ -694,6 +706,26 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             threading.Thread(target=work, daemon=True, name="zar-story").start()
             return ("Estoy preparando la historia completa en segundo plano (tarda unos 2–5 minutos porque es larga y en dos idiomas). "
                     "Díselo al usuario en una frase y que mientras tanto puede seguir hablándote; en cuanto esté lista empezarás a contarla.")
+        if act in ("story_resume", "story_back"):
+            sto = t.get("story") or {}
+            chs = sto.get("chapters") or []
+            if not chs:
+                return "No hay ninguna historia empezada. Ofrece contarle el cuaderno como una historia."
+            i = min(int(sto.get("i", 0)), len(chs) - 1)
+            c = chs[i]
+            heard = (LAST_HEARD or "").strip()
+            tail = heard[-400:]
+            sty = sto.get("style") or ""
+            how = CHISME if (not sty or any(k in sty.lower() for k in ("chisme", "cotilleo", "reality", "isla"))) else sty
+            if act == "story_back":
+                return (f"REPITE en voz alta, {how}, lo último que contaste (lo que el usuario oyó justo antes de cortarte): «{tail or 'el principio del capítulo'}». "
+                        f"Después SIGUE contando el capítulo {i + 1} desde ese punto, sin volver a empezar. Texto del capítulo como referencia:\n\n"
+                        f"{c.get('story_es', '')}")
+            return (f"SIGUE contando el capítulo {i + 1} {how}, EXACTAMENTE desde donde el usuario lo dejó de oír"
+                    + (f" (lo último que oyó fue: «…{tail}»)" if tail else "")
+                    + ". Arranca con una muletilla corta de chisme («bueno, pues como te decía…») y no repitas lo ya contado. "
+                      "Al acabar el capítulo, claves en una frase y pregunta si sigues (study action=story_next).\n\nTexto del capítulo:\n\n"
+                    + c.get("story_es", ""))
         if act in ("story_next", "story_repeat", "story_chapter"):
             sto = t.get("story") or {}
             i = int(sto.get("i", 0))
@@ -731,7 +763,8 @@ STUDY_DECLARATION = {
         "study; add_material (file name) when they mention notes/temario/PDF/slides/photos; plan (study plan until the exam); "
         "summary (professional summary); story (tells the material — or a part of it given in scope, e.g. 'from the start up to Institutional Writers II' — "
         "COMPLETE as an engaging story, in Spanish AND English, opened in Edge, and returns chapter 1 for YOU to narrate aloud; "
-        "story_next / story_repeat / story_chapter(chapter) give the next / same / a given chapter to narrate); quiz (interactive test in Edge); exam (printable mock exam with answer key); "
+        "story_next / story_repeat / story_chapter(chapter) give the next / same / a given chapter to narrate; story_resume = continue "
+        "exactly where the listener stopped hearing (after a pause or a question); story_back = repeat the last bit they heard); quiz (interactive test in Edge); exam (printable mock exam with answer key); "
         "flashcards (cards + Anki); oral_quiz (question bank for YOU to ask aloud one by one and correct); "
         "report (after an oral quiz, or when they ask to send their progress/results to their study chat: pass score, weak, failed, strong — "
         "it copies a report and opens their Claude study chat to paste it); notebooks (list the notebooks in Documentos\\ZAR\\Cuadernos; "
@@ -741,7 +774,7 @@ STUDY_DECLARATION = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
+            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | story_resume | story_back | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
             "url": {"type": "STRING", "description": "Link of the study chat (set_chat)"},
             "score": {"type": "STRING", "description": "report: result, e.g. '6/10'"},
             "weak": {"type": "STRING", "description": "report: parts of the topic they got wrong"},

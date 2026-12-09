@@ -93,6 +93,7 @@ if os.name == "nt":
     _sp.Popen.__init__ = _popen_hidden
 
 import asyncio
+import queue
 import collections
 import importlib
 import re
@@ -1509,7 +1510,7 @@ def _zar_rules() -> str:
         "use the one of their last sentence.\n\n"
         "STUDY (very important): when the user says what they are studying (subject/topic/course/exam date), call "
         "study action=set_topic. When they mention their notes, temario, PDF, slides or photos of notes, call study "
-        "action=add_material with the file name. If they ask you to tell/explain the material (or part of it, e.g. «desde el inicio hasta X») as a story, use study action=story with scope; when the chapter text arrives, NARRATE it aloud like a gripping podcast storyteller, then ask whether to continue (study action=story_next). If they ask for a study plan for an exam that is very close, still use study action=plan (it makes an intensive plan). For ANY exam, test, quiz, questions, study plan, summary or flashcards about "
+        "action=add_material with the file name. If they ask you to tell/explain the material (or part of it, e.g. «desde el inicio hasta X») as a story, use study action=story with scope; when the chapter text arrives, NARRATE it aloud as juicy gossip (a friend telling an incredible story, exact facts), then ask whether to continue (study action=story_next). While telling it obey: pause → just say «vale, en pausa» and wait; continue → study action=story_resume; repeat the last part → study action=story_back; a question about the topic → answer it, then call study action=story_resume yourself. If they ask for a study plan for an exam that is very close, still use study action=plan (it makes an intensive plan). For ANY exam, test, quiz, questions, study plan, summary or flashcards about "
         "what they study ALWAYS use study (exam / quiz / plan / summary / flashcards) — NEVER invent questions yourself: yours "
         "end up too basic or off-topic. If they want you to ask questions out loud, call study action=oral_quiz and ask the "
         "returned questions ONE AT A TIME, wait, correct each answer against the key (accept other wording), explain briefly, "
@@ -1627,6 +1628,11 @@ class JarvisLive:
         self._holding = False          # after you cut in: ZAR's remaining voice is kept here, not played
         self._held: list[bytes] = []
         self._held_done = False        # Gemini finished that answer while it was held
+        self._speak_ring: list[bytes] = []
+        self._talk_q = queue.Queue(maxsize=300)
+        self._said_name_t = 0.0
+        self._prev_text = ""
+        threading.Thread(target=self._talk_worker, daemon=True, name="zar-talk").start()
         self._srv_cut_t = 0.0          # Gemini itself detected you talking
         self._prebuffer: list[bytes] = []
         self._use_audio_kw = True     # send_realtime_input(audio=...) o el antiguo media=...
@@ -1791,14 +1797,21 @@ class JarvisLive:
         print(f"[ZAR] Habla: {name or 'voz desconocida'}")
         if not self._loop or not self.session:
             return
-        text = (f"[SISTEMA — no respondas a este mensaje] La persona que te habla ahora es {name}."
-                if name else
-                "[SISTEMA — no respondas a este mensaje] La persona que te habla ahora no es una voz conocida.")
-        asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(turns={"role": "user", "parts": [{"text": text}]},
-                                             turn_complete=False),
-            self._loop,
-        )
+        # sending text while someone talks or while ZAR answers makes Gemini cut and restart its answer:
+        # keep it and send it quietly once the answer has finished
+        self._speaker_note = (f"[SISTEMA — no respondas a este mensaje] La persona que te habla ahora es {name}."
+                              if name else
+                              "[SISTEMA — no respondas a este mensaje] La persona que te habla ahora no es una voz conocida.")
+
+    async def _send_speaker_note(self, session):
+        note, self._speaker_note = getattr(self, "_speaker_note", None), None
+        if not note or session is not self.session:
+            return
+        await asyncio.sleep(0.6)
+        try:
+            await session.send_client_content(turns={"role": "user", "parts": [{"text": note}]}, turn_complete=False)
+        except Exception:
+            pass
 
     def _greet(self):
         """Saludo de arranque: una frase, una sola vez."""
@@ -2488,6 +2501,18 @@ class JarvisLive:
             if not BARGE_IN:
                 return
 
+            # what you say while ZAR talks also goes to a local recogniser (see _talk_worker)
+            self._speak_ring.append(data)
+            if len(self._speak_ring) > 24:
+                del self._speak_ring[:-24]
+            if time.monotonic() >= self._barge_until:
+                try:
+                    smp = (raw_in if MIC_AUTO_GAIN else indata)[:, 0].astype(np.float32)
+                    lv = float(np.sqrt(np.mean(smp * smp))) if smp.size else 0.0
+                    self._talk_q.put_nowait((indata[:, 0].astype(np.int16).tobytes(), lv))
+                except Exception:
+                    pass
+
             # ZAR está hablando: solo dejamos pasar tu voz si suena claramente
             # por encima de su propio eco, para que pueda interrumpirse sin cortarse solo.
             now = time.monotonic()
@@ -2547,12 +2572,96 @@ class JarvisLive:
             print(f"[ZAR] Mic error: {e}")
             raise
 
+    def _talk_worker(self):
+        """While ZAR talks: a local recogniser listens to the mic. Its own voice comes back as the words it is saying,
+        so words that ZAR did NOT just say (or its name) mean someone is talking to it → stop and listen."""
+        import difflib
+        import unicodedata
+
+        def norm(x):
+            x = "".join(c for c in unicodedata.normalize("NFD", x.lower()) if unicodedata.category(c) != "Mn")
+            return re.findall(r"[a-zñ]{2,}", x)
+        rec, model_ok, last_reset = None, False, 0.0
+        loud: list[float] = []
+        seen = ""
+        while True:
+            try:
+                pcm, lv = self._talk_q.get(timeout=0.5)
+            except queue.Empty:
+                if rec is not None and time.monotonic() - last_reset > 1.0:
+                    try:
+                        rec.Reset()
+                    except Exception:
+                        pass
+                    seen, loud, last_reset = "", [], time.monotonic()
+                continue
+            if rec is None:
+                w = self._wake
+                mdl = getattr(getattr(w, "spotter", None), "model", None) if w is not None else None
+                if mdl is None:
+                    continue
+                try:
+                    import vosk
+                    rec = vosk.KaldiRecognizer(mdl, SEND_SAMPLE_RATE)
+                except Exception as e:
+                    print(f"[ZAR] Detector de voz mientras hablo no disponible: {e}")
+                    self._talk_q = queue.Queue(maxsize=1)
+                    return
+            loud = (loud + [lv])[-12:]
+            try:
+                if rec.AcceptWaveform(pcm):
+                    txt = json.loads(rec.Result()).get("text", "")
+                    final = True
+                else:
+                    txt = json.loads(rec.PartialResult()).get("partial", "")
+                    final = False
+            except Exception:
+                continue
+            if not txt or txt == seen:
+                continue
+            seen = "" if final else txt
+            words = norm(txt)
+            if not words:
+                continue
+            mine = set(norm(self._turn_text + " " + self._prev_text))
+            novel = [w for w in words[-6:] if w not in mine and not difflib.get_close_matches(w, mine, n=1, cutoff=0.72)]
+            name = bool(re.search(r"\b(zar|sar|zara|sara|tsar|czar)\b", " ".join(words))) and time.monotonic() - self._said_name_t > 3
+            outs = [l for (tt, l) in list(self._out_levels) if time.monotonic() - tt < 0.5]
+            out_now = max(outs) if outs else 0.0
+            echo = self._echo_gain * out_now if self._echo_gain > 0 else self._echo_rms
+            voiced = sum(1 for l in loud if l > max(BARGE_IN_MIN_RMS * 0.6, echo * 1.3))
+            cmd = [w for w in novel if w in ("pausa", "pausala", "espera", "stop", "calla", "callate", "repite", "repiteme",
+                                             "oye", "perdona", "pregunta", "sigue", "alto")]
+            if name or (cmd and voiced >= 2) or (len(novel) >= 2 and voiced >= 3):
+                why = "tu nombre" if name else (f"orden: {cmd[0]}" if cmd else f"palabras nuevas: {' '.join(novel[:4])}")
+                print(f"[ZAR] Te oigo hablar mientras hablo ({why}): me callo")
+                try:
+                    rec.Reset()
+                except Exception:
+                    pass
+                seen, loud = "", []
+                if self._loop is not None:
+                    self._loop.call_soon_threadsafe(self._barge_from_words)
+
+    def _barge_from_words(self):
+        if time.monotonic() < self._barge_until or not self._is_speaking:
+            return
+        now = time.monotonic()
+        self._barge_until = now + BARGE_IN_HOLD_S + 1.0
+        for chunk in self._speak_ring[-18:]:                 # the start of what you said (~1 s)
+            self._queue_mic(self._loop, chunk)
+        self._speak_ring = []
+        self._cut_until = now + 8.0
+        self._on_barge_in()
+
     def _on_barge_in(self):
         """You spoke over ZAR: stop at once; if it turns out you said nothing, carry on where it stopped."""
         rx, played = max(1, self._turn_rx), self._turn_play
         text = self._turn_text or ""
         said = text[:int(len(text) * min(1.0, played / rx))]
         said = said[:said.rfind(" ")] if " " in said[-30:] else said
+        if study_mod is not None:
+            study_mod.LAST_HEARD = said
         held = []
         while not self.audio_in_queue.empty():
             try:
@@ -2692,6 +2801,8 @@ class JarvisLive:
                             if txt:
                                 out_buf.append(txt)
                                 self._turn_text = _join_transcript(out_buf)
+                                if re.search(r"\bzar\b", txt.lower()):
+                                    self._said_name_t = time.monotonic()
 
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = _clean_transcript(sc.input_transcription.text)
@@ -2706,9 +2817,12 @@ class JarvisLive:
                                 self._held_done = True       # set again if the held rest is played
                             else:
                                 self._turn_rx = self._turn_play = 0
+                                self._prev_text = self._turn_text[-1500:]
                                 self._turn_text = ""
                             if self._turn_done_event and not self._holding:
                                 self._turn_done_event.set()
+                            if getattr(self, "_speaker_note", None) and not self._holding:
+                                asyncio.create_task(self._send_speaker_note(session))
 
                             full_in = _join_transcript(in_buf)
                             if full_in:
