@@ -59,7 +59,8 @@ def remote_version(c: dict | None = None) -> int | None:
     c = c or _cfg()
     urls = [f"https://api.github.com/repos/{c['repo']}/contents/version.txt?ref={c['branch']}"]
     if not c.get("token"):
-        urls.insert(0, f"https://raw.githubusercontent.com/{c['repo']}/{c['branch']}/version.txt")
+        # «?t=…» skips GitHub's cache (raw files can lag ~5 min behind a new version)
+        urls.insert(0, f"https://raw.githubusercontent.com/{c['repo']}/{c['branch']}/version.txt?t={int(time.time())}")
     for u in urls:
         try:
             return int(_get(u, c.get("token", "")).decode().strip())
