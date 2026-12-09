@@ -327,12 +327,89 @@ def _select_text(blobs: list, part=None, keywords: str = "", budget: int = 70_00
     return out
 
 
+HF_MODELS = ["meta-llama/Llama-3.3-70B-Instruct", "Qwen/Qwen2.5-72B-Instruct", "deepseek-ai/DeepSeek-V3"]
+HF_MAX_CHARS = 90_000            # ~22k tokens: fits these models' context and keeps the (small) free credit going further
+
+
+def _hf_token() -> str:
+    try:
+        cfg = json.loads((documents._base_dir() / "config" / "api_keys.json").read_text(encoding="utf-8"))
+        return (cfg.get("huggingface_token") or cfg.get("hf_token") or "").strip()
+    except Exception:
+        return ""
+
+
+def _pdf_text(p: Path) -> str:
+    try:
+        from pypdf import PdfReader
+        return "\n".join((pg.extract_text() or "") for pg in PdfReader(str(p)).pages)
+    except Exception:
+        return ""
+
+
+def _hf_generate(head: str, blobs: list, part, keywords: str, task: str) -> dict:
+    """Same request on Hugging Face (text only, shorter material). Used only when Gemini fails."""
+    import urllib.request
+    if part or keywords:
+        texts = _select_text(blobs, part, keywords, budget=HF_MAX_CHARS)
+    else:                                           # whole material asked: an even sample across the syllabus
+        allc = [(n, c) for n, txt in blobs for c in _chunks(txt, 6000)]
+        step = max(1, -(-sum(len(c) for _, c in allc) // HF_MAX_CHARS))
+        texts = ["\n".join(c for _, c in allc[::step])[:HF_MAX_CHARS]]
+    material = "\n\n".join(texts)[:HF_MAX_CHARS]
+    prompt = (head + "MATERIAL DEL ALUMNO:\n" + material + "\n\nTAREA:\n" + task +
+              "\n\nResponde SOLO con el JSON pedido, sin texto antes ni después.")
+    last = None
+    for model in HF_MODELS:
+        try:
+            body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
+                               "max_tokens": 8000, "temperature": 0.4}).encode()
+            req = urllib.request.Request("https://router.huggingface.co/v1/chat/completions", data=body,
+                                         headers={"Authorization": f"Bearer {_hf_token()}", "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=240) as r:
+                out = json.loads(r.read().decode())
+            txt = out["choices"][0]["message"]["content"]
+            _log(f"Hugging Face ({model}) respondió en lugar de Gemini")
+            try:
+                return documents._parse_json(txt)
+            except Exception:
+                return _repair_json(txt)
+        except Exception as e:
+            msg = str(e)
+            if hasattr(e, "read"):
+                try:
+                    msg += " " + e.read().decode()[:200]
+                except Exception:
+                    pass
+            last = msg[:300]
+            _log(f"Hugging Face {model}: {last}")
+            if "402" in msg or "credit" in msg.lower():
+                raise RuntimeError("se ha acabado el crédito gratuito de Hugging Face de este mes")
+    raise RuntimeError(last or "sin respuesta")
+
+
+def set_hf_token(token: str) -> str:
+    tok = (token or "").strip()
+    if not re.match(r"^hf_[A-Za-z0-9]{20,}$", tok):
+        return "Eso no parece un token de Hugging Face (empieza por hf_). Que lo pegue escrito en el chat de ZAR."
+    f = documents._base_dir() / "config" / "api_keys.json"
+    try:
+        cfg = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+    except Exception:
+        cfg = {}
+    cfg["huggingface_token"] = tok
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    return "Token de Hugging Face guardado: si Gemini no puede, usaré Hugging Face (también para las imágenes)."
+
+
 def _generate(t: dict, task: str, think: str = "low", part=None, keywords: str = "") -> dict:
     """Asks Gemini with the student's own materials attached (PDFs and images directly, the rest as text).
     part / keywords: send only a slice / the relevant passages of text notebooks (fewer tokens = faster, no quota block)."""
     from google.genai import types
     client = documents._gemini()
     parts, blobs, est = [], [], 0
+    pdf_txt: list = []
     for p in _sources(t):
         try:
             if p.suffix.lower() in (".html", ".htm", ".mhtml", ".mht", ".txt", ".md"):
@@ -342,6 +419,10 @@ def _generate(t: dict, task: str, think: str = "low", part=None, keywords: str =
                                        p.read_text(encoding="utf-8", errors="ignore"))[:1_200_000]
                 blobs.append((p.name, _TXT_CACHE[key]))
                 continue
+            if p.suffix.lower() == ".pdf" and _hf_token():
+                ptxt = _pdf_text(p)                 # only for the Hugging Face backup (it can't read PDFs)
+                if ptxt.strip():
+                    pdf_txt.append((p.name, ptxt[:400_000]))
             part_ = documents._file_part(p, client)
             if isinstance(part_, str):
                 blobs.append((p.name, part_[:400_000]))
@@ -396,7 +477,8 @@ def _generate(t: dict, task: str, think: str = "low", part=None, keywords: str =
                 continue
             busy_n = tried_busy_count.get(model, 0)
             m_retry = re.search(r"retry in ([\d.]+)s|'retryDelay': '(\d+)s'", str(e))
-            if any(k in str(e) for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded")) and busy_n < 3:
+            max_busy = 1 if _hf_token() else 3        # with the Hugging Face backup there's no point waiting long
+            if any(k in str(e) for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded")) and busy_n < max_busy:
                 tried_busy_count[model] = busy_n + 1   # Google is busy / quota for this minute: wait and try the same model again
                 wait = (float(m_retry.group(1) or m_retry.group(2)) + 2) if m_retry else (8, 20, 30)[busy_n]
                 wait = min(wait, 65)
@@ -406,6 +488,13 @@ def _generate(t: dict, task: str, think: str = "low", part=None, keywords: str =
                 continue
             last = e
             _log(f"{model} no pudo ({str(e)[:300]})")
+    # Gemini can't right now (quota / overloaded): Hugging Face as a backup, if there is a token
+    if _hf_token():
+        try:
+            return _hf_generate(head, blobs + pdf_txt, part, keywords, task)
+        except Exception as e:
+            _log(f"Hugging Face tampoco pudo: {e}")
+            last = f"{last} · Hugging Face: {e}"
     raise RuntimeError(f"Gemini no respondió: {last}")
 
 
@@ -1416,6 +1505,8 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
                     + (f"Cuadernos de este tema que usaré: {', '.join(p.name for p in nb[:5])}. " if nb else
                        "No hay cuadernos de este tema en la carpeta Cuadernos. ")
                     + "Si tienes más apuntes en PDF/Word/fotos, dime cómo se llama el archivo y los uso para todo.")
+        if act in ("set_hf_token", "hf_token"):
+            return set_hf_token(a.get("url") or a.get("file") or a.get("token") or "")
         if act in ("set_chat", "chat_link"):
             url = (a.get("url") or a.get("file") or "").strip()
             if not re.match(r"https?://", url):
@@ -1647,6 +1738,7 @@ STUDY_DECLARATION = {
         "report (after an oral quiz, or when they ask to send their progress/results to their study chat: pass score, weak, failed, strong — "
         "it copies a report and opens their Claude study chat to paste it); notebooks (list the notebooks in Documentos\\ZAR\\Cuadernos; "
         "open=true opens the folder); set_chat (url = link of their Claude study chat); open_chat; list; status. "
+        "set_hf_token(token) saves a Hugging Face token (hf_…) used as backup when Gemini is busy or out of quota. "
         "Notebooks in the Cuadernos folder are used AUTOMATICALLY for the matching subject — no need to add them. "
         "Everything created is SAVED: saved = list it; open_saved(kind, which) = reopen without generating; summary/plan/flashcards asked "
         "again reopen the saved one unless regenerate=true. "
@@ -1654,8 +1746,9 @@ STUDY_DECLARATION = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | story_resume | story_back | story_rewind | story_restart | saved | open_saved | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
+            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | story_resume | story_back | story_rewind | story_restart | set_hf_token | saved | open_saved | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
             "url": {"type": "STRING", "description": "Link of the study chat (set_chat)"},
+            "token": {"type": "STRING", "description": "set_hf_token: the user's Hugging Face token (hf_…), used when Gemini can't"},
             "score": {"type": "STRING", "description": "report: result, e.g. '6/10'"},
             "weak": {"type": "STRING", "description": "report: parts of the topic they got wrong"},
             "failed": {"type": "STRING", "description": "report: failed questions with the right answer, separated by ';'"},

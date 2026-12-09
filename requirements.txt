@@ -44,3 +44,4 @@ flask-socketio
 pdf2docx
 pywin32
 openpyxl
+pypdf
