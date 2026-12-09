@@ -2542,17 +2542,13 @@ class JarvisLive:
             outs = [lv for (tt, lv) in list(self._out_levels) if now - tt < 0.5]
             out_now = max(outs) if outs else 0.0
             warm = time.monotonic() - getattr(self, "_speak_t0", 0.0) < 0.6
+            echo_now = self._echo_gain * out_now if self._echo_gain > 0 else self._echo_rms
+            # threshold always relative to what the mic picks up of ZAR right now (its echo) and to YOUR normal voice
+            # (while ZAR talks Windows turns your voice down to about a third, so a fixed high number never works)
+            threshold = max(60.0, self._spk_floor * 6.0, echo_now * BARGE_IN_VOICE_RATIO,
+                            min(self._speech_rms * 0.15, 150.0)) * (1.5 if warm else 1.0)
             if self._echo_gain <= 0:
-                threshold = max(BARGE_IN_MIN_RMS * (2.0 if warm else 1.0), self._echo_rms * BARGE_IN_ECHO_RATIO)
-            else:
-                threshold = max(BARGE_IN_MIN_RMS * (1.6 if warm else 0.8),
-                                self._echo_gain * out_now * BARGE_IN_VOICE_RATIO + self._bg_rms * 2.0)
-            if self._echo_gain * out_now < 60 and self._spk_floor < 40:
-                # Windows / the sound card already removes ZAR's own voice from the mic (the mic reads ~0 while it talks):
-                # then any real voice is you, even if you speak softly → threshold from YOUR normal voice level
-                # (while ZAR talks Windows also turns YOUR voice down: ~1/3 of your normal level reaches the mic)
-                threshold = max(50.0, self._spk_floor * 8.0, self._echo_gain * out_now * 2.5,
-                                min(self._speech_rms * 0.12, 120.0))
+                threshold = max(threshold, 300.0)          # first seconds: the echo isn't learnt yet
             self._cur_thr = threshold
             self._vmax = max(getattr(self, "_vmax", 0.0), rms)
 
