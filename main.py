@@ -93,6 +93,7 @@ if os.name == "nt":
     _sp.Popen.__init__ = _popen_hidden
 
 import asyncio
+import collections
 import importlib
 import re
 import threading
@@ -222,7 +223,9 @@ def _voice_name() -> str:
 BARGE_IN            = True     # False = el micro se apaga mientras habla (comportamiento antiguo)
 BARGE_IN_MIN_RMS    = 1000     # Volumen mínimo de tu voz para cortarle. Súbelo si se corta solo.
 BARGE_IN_ECHO_RATIO = 1.8      # Cuántas veces más fuerte que su propio eco tiene que ser tu voz
-BARGE_IN_FRAMES     = 3        # Bloques seguidos (~64 ms cada uno) por encima del umbral para cortarle
+BARGE_IN_FRAMES     = 4        # Bloques seguidos (~64 ms cada uno) por encima del umbral para cortarle
+BARGE_IN_VOICE_RATIO = 2.2     # Tu voz debe sonar este número de veces más fuerte que el eco de lo que ZAR dice EN ESE MOMENTO
+RESUME_AFTER_S      = 3.5      # Si le cortas y no dices nada en estos segundos, ZAR sigue donde lo dejó
 BARGE_IN_HOLD_S     = 2.5      # Segundos que el micro queda abierto tras detectar que le hablas
 
 # Sensibilidad del micro: sube tu voz automáticamente si el micro del portátil capta bajo
@@ -1506,7 +1509,7 @@ def _zar_rules() -> str:
         "use the one of their last sentence.\n\n"
         "STUDY (very important): when the user says what they are studying (subject/topic/course/exam date), call "
         "study action=set_topic. When they mention their notes, temario, PDF, slides or photos of notes, call study "
-        "action=add_material with the file name. If they ask you to tell/explain the material (or part of it, e.g. «desde el inicio hasta X») as a story, use study action=story with scope. For ANY exam, test, quiz, questions, study plan, summary or flashcards about "
+        "action=add_material with the file name. If they ask you to tell/explain the material (or part of it, e.g. «desde el inicio hasta X») as a story, use study action=story with scope; when the chapter text arrives, NARRATE it aloud like a gripping podcast storyteller, then ask whether to continue (study action=story_next). If they ask for a study plan for an exam that is very close, still use study action=plan (it makes an intensive plan). For ANY exam, test, quiz, questions, study plan, summary or flashcards about "
         "what they study ALWAYS use study (exam / quiz / plan / summary / flashcards) — NEVER invent questions yourself: yours "
         "end up too basic or off-topic. If they want you to ask questions out loud, call study action=oral_quiz and ask the "
         "returned questions ONE AT A TIME, wait, correct each answer against the key (accept other wording), explain briefly, "
@@ -1613,6 +1616,18 @@ class JarvisLive:
         self._loud_frames  = 0
         self._barge_until  = 0.0
         self._cut_until    = 0.0      # you interrupted: the rest of the old answer is not played
+        self._out_levels   = collections.deque(maxlen=64)   # (time, rms) of what the speakers just played
+        self._echo_gain    = 0.0      # mic level ÷ speaker level while you're quiet (learnt)
+        self._noise_rms    = 200.0
+        self._turn_rx = 0             # bytes of voice received / played in the current answer
+        self._turn_play = 0
+        self._turn_text = ""          # what ZAR is saying in the current answer (transcript so far)
+        self._last_user_text_t = 0.0
+        self._resume_task = None
+        self._holding = False          # after you cut in: ZAR's remaining voice is kept here, not played
+        self._held: list[bytes] = []
+        self._held_done = False        # Gemini finished that answer while it was held
+        self._srv_cut_t = 0.0          # Gemini itself detected you talking
         self._prebuffer: list[bytes] = []
         self._use_audio_kw = True     # send_realtime_input(audio=...) o el antiguo media=...
 
@@ -2482,9 +2497,16 @@ class JarvisLive:
 
             samples = (raw_in if MIC_AUTO_GAIN else indata)[:, 0].astype(np.float32)
             rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
-            # the first moments of each answer: its own echo isn't learnt yet, be stricter
+            # Echo model: how loud ZAR is RIGHT NOW (last ~0.5 s of what the speakers played) × how much of it reaches
+            # the mic. In the gaps between ZAR's words its echo is small, so your voice gets through easily.
+            outs = [lv for (tt, lv) in list(self._out_levels) if now - tt < 0.5]
+            out_now = max(outs) if outs else 0.0
             warm = time.monotonic() - getattr(self, "_speak_t0", 0.0) < 0.6
-            threshold = max(BARGE_IN_MIN_RMS * (2.0 if warm else 1.0), self._echo_rms * BARGE_IN_ECHO_RATIO)
+            if self._echo_gain <= 0:
+                threshold = max(BARGE_IN_MIN_RMS * (2.0 if warm else 1.0), self._echo_rms * BARGE_IN_ECHO_RATIO)
+            else:
+                threshold = max(BARGE_IN_MIN_RMS * (1.6 if warm else 0.8),
+                                self._echo_gain * out_now * BARGE_IN_VOICE_RATIO + self._noise_rms * 2.0)
 
             if rms > threshold:
                 self._loud_frames += 1
@@ -2497,13 +2519,18 @@ class JarvisLive:
                     self._loud_frames = 0
                     # stop talking right away (don't wait for Gemini) and drop the rest of that answer
                     self._cut_until = now + 8.0
-                    loop.call_soon_threadsafe(self._flush_playback)
+                    loop.call_soon_threadsafe(self._on_barge_in)
                     print(f"[ZAR] Interrupción detectada (voz {rms:.0f} > umbral {threshold:.0f})")
             else:
                 self._loud_frames = 0
                 self._prebuffer.clear()
                 # Aprende cuánto se oye a sí mismo por los altavoces
                 self._echo_rms = 0.9 * self._echo_rms + 0.1 * rms
+                if out_now > 400:
+                    g = min(rms / out_now, 3.0)
+                    self._echo_gain = g if self._echo_gain <= 0 else 0.95 * self._echo_gain + 0.05 * g
+                elif out_now < 50:
+                    self._noise_rms = 0.95 * self._noise_rms + 0.05 * rms
 
         try:
             with sd.InputStream(
@@ -2519,6 +2546,58 @@ class JarvisLive:
         except Exception as e:
             print(f"[ZAR] Mic error: {e}")
             raise
+
+    def _on_barge_in(self):
+        """You spoke over ZAR: stop at once; if it turns out you said nothing, carry on where it stopped."""
+        rx, played = max(1, self._turn_rx), self._turn_play
+        text = self._turn_text or ""
+        said = text[:int(len(text) * min(1.0, played / rx))]
+        said = said[:said.rfind(" ")] if " " in said[-30:] else said
+        held = []
+        while not self.audio_in_queue.empty():
+            try:
+                held.append(self.audio_in_queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        self._held, self._holding, self._held_done = held, True, False
+        self._flush_playback()
+        t0 = time.monotonic()
+        if self._resume_task and not self._resume_task.done():
+            self._resume_task.cancel()
+        self._resume_task = asyncio.ensure_future(self._resume_if_silent(t0, said, text))
+
+    async def _resume_if_silent(self, t0: float, said: str, full: str):
+        await asyncio.sleep(RESUME_AFTER_S)
+        while time.monotonic() < self._barge_until:          # mic still open for you
+            await asyncio.sleep(0.3)
+        await asyncio.sleep(1.0)
+        held, self._held, self._holding = self._held, [], False
+        if self._last_user_text_t > t0 or not self.session:
+            if self._held_done:
+                self._turn_rx = self._turn_play = 0
+                self._turn_text = ""
+            return                                            # you did say something: Gemini answers that
+        print("[ZAR] No has dicho nada tras cortarme: sigo donde lo dejé")
+        self._cut_until = 0.0
+        if held and self._srv_cut_t < t0:
+            # Gemini never stopped: just play the rest of the answer from the exact point it was cut
+            for ch in held:
+                self.audio_in_queue.put_nowait(ch)
+            if self._held_done and self._turn_done_event:
+                self._turn_done_event.set()
+            return
+        tail = said[-350:]
+        if not tail.strip():
+            return
+        try:
+            await self.session.send_client_content(
+                turns={"role": "user", "parts": [{"text":
+                    "[SISTEMA — no lo menciones ni pidas perdón] Te has callado porque pareció que te hablaban, pero no han dicho "
+                    "nada. Sigue EXACTAMENTE donde lo dejaste, con el mismo tono, sin repetir lo ya dicho y sin resumir. "
+                    f"Lo último que llegaste a decir fue: «…{tail}». Continúa desde ahí."}]},
+                turn_complete=True)
+        except Exception as e:
+            print(f"[ZAR] No pude reanudar: {e}")
 
     def _flush_playback(self):
         """Corta en seco lo que ZAR estaba diciendo."""
@@ -2560,9 +2639,15 @@ class JarvisLive:
                             self._turn_done_event.clear()
                         # Trozos de ~100 ms: así una interrupción corta el audio al instante
                         data = response.data
-                        if time.monotonic() < self._cut_until:
-                            data = b""            # the answer you interrupted: don't play the rest
+                        self._turn_rx += len(data)
                         step = RECEIVE_SAMPLE_RATE // 10 * 2
+                        if self._holding:
+                            # you cut in: keep the rest of the answer in case you said nothing
+                            for i in range(0, len(data), step):
+                                self._held.append(data[i:i + step])
+                            data = b""
+                        elif time.monotonic() < self._cut_until:
+                            data = b""            # the answer you interrupted: don't play the rest
                         for i in range(0, len(data), step):
                             self.audio_in_queue.put_nowait(data[i:i + step])
 
@@ -2591,8 +2676,12 @@ class JarvisLive:
                         sc = response.server_content
 
                         if getattr(sc, "interrupted", False):
+                            self._srv_cut_t = time.monotonic()
+                            self._held = []
                             self._cut_until = 0.0
                             self._flush_playback()
+                            self._turn_rx = self._turn_play = 0
+                            self._turn_text = ""
                             if out_buf:
                                 said = _join_transcript(out_buf)
                                 self.ui.write_log(f"ZAR: {said} …")
@@ -2602,15 +2691,23 @@ class JarvisLive:
                             txt = _clean_transcript(sc.output_transcription.text)
                             if txt:
                                 out_buf.append(txt)
+                                self._turn_text = _join_transcript(out_buf)
 
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
                                 in_buf.append(txt)
+                                if len(re.sub(r"[^\w]", "", txt)) >= 2:
+                                    self._last_user_text_t = time.monotonic()
 
                         if sc.turn_complete:
                             self._cut_until = 0.0
-                            if self._turn_done_event:
+                            if self._holding:
+                                self._held_done = True       # set again if the held rest is played
+                            else:
+                                self._turn_rx = self._turn_play = 0
+                                self._turn_text = ""
+                            if self._turn_done_event and not self._holding:
                                 self._turn_done_event.set()
 
                             full_in = _join_transcript(in_buf)
@@ -2693,11 +2790,17 @@ class JarvisLive:
                             if self._turn_done_event and self._turn_done_event.is_set():
                                 break
                 self.set_speaking(True)
-                if self._hud is not None:
-                    pcm = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
-                    if pcm.size:
+                pcm = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+                if pcm.size:
+                    step_n = max(1, RECEIVE_SAMPLE_RATE // 20)          # level every 50 ms, for the echo model
+                    t_now = time.monotonic()
+                    for k in range(0, pcm.size, step_n):
+                        seg = pcm[k:k + step_n]
+                        self._out_levels.append((t_now + k / RECEIVE_SAMPLE_RATE, float(np.sqrt(np.mean(seg * seg)))))
+                    if self._hud is not None:
                         self._hud.set_level("out", float(np.sqrt(np.mean(pcm * pcm))) / 7000)
                 await asyncio.to_thread(stream.write, chunk)
+                self._turn_play += len(chunk)
         except Exception as e:
             print(f"[JARVIS] Play error: {e}")
             raise

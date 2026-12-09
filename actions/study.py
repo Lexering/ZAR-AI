@@ -254,9 +254,12 @@ def make_plan(t: dict, days: int = 0, hours: float = 0, start: str = "") -> str:
     except ValueError:
         exam = None
     n = days or ((exam - d0).days if exam and exam > d0 else 14)
-    n = max(3, min(n, 90))
-    h = hours or t.get("hours_per_day") or 2
+    n = max(1, min(n, 90))
+    h = hours or t.get("hours_per_day") or (6 if n <= 3 else 2)
     task = f"""Crea un PLAN DE ESTUDIO PROFESIONAL de {n} días (del {d0.isoformat()} {'al examen del ' + exam.isoformat() if exam else 'en adelante'}), {h} h al día.
+{('QUEDAN MUY POCOS DÍAS: haz un PLAN INTENSIVO DE EMERGENCIA. Divide cada día en bloques (mañana / tarde / noche, de 50 min con '
+   '10 de descanso), prioriza lo que más peso tiene en el examen y lo más preguntado, usa repaso activo (contarlo en voz alta, tests, '
+   'tarjetas), un simulacro corto cada día y un repaso final rápido la víspera; nada de leer pasivamente. Una "session" por bloque. ' if n <= 3 else '')}
 Hazlo como lo haría un buen profesor/coach de estudio:
 1. Divide el temario en unidades/apartados reales del tema (con su peso aproximado en el examen y dificultad).
 2. Reparte las sesiones día a día con objetivos concretos y medibles, usando recuerdo activo, repaso espaciado (repasar lo visto a los 1, 3 y 7 días),
@@ -299,10 +302,15 @@ body.en .es,body.es .en{display:none}
 """
 
 
-def make_story(t: dict, scope: str = "", style: str = "") -> str:
+def make_story(t: dict, scope: str = "", style: str = "", narrate: bool = True, lang: str = "es") -> str:
     """The material told as an engaging story, complete, in Spanish AND English (button to switch)."""
     task = f"""Cuenta {('esta parte del material: ' + scope) if scope else 'todo el material del tema'} COMPLETA, en orden, como una HISTORIA
-interesante y fácil de recordar (como un buen narrador o un profesor que engancha): personajes, fechas, conflictos, giros, causas y consecuencias.
+que ENGANCHE a escucharla, como un gran narrador de pódcast o de documental: empieza cada capítulo con un gancho (una escena, una pregunta,
+un misterio), sitúa al oyente en el lugar y la época, presenta a los personajes (reyes, jueces, autores, partes de los casos) con vida, crea
+tensión (¿quién ganará?, ¿qué decidirá el tribunal?), usa comparaciones sencillas para lo difícil, háblale al oyente de tú y termina cada
+capítulo con un pequeño cliffhanger que conecte con el siguiente. Puedes dramatizar escenas con frases breves, pero SIN inventar datos,
+decisiones ni citas: las citas reales del material, literales. Está pensada para ESCUCHARSE en voz alta: frases claras y con ritmo,
+cada capítulo de 350–650 palabras.
 No te saltes nada importante: cada apartado del material entre el inicio y el final indicados debe aparecer, con sus conceptos, artículos,
 secciones de leyes, casos (hechos, decisión y por qué), autores y fechas EXACTOS como aparecen en el material. Nada inventado.
 {('Estilo pedido: ' + style + '. ') if style else ''}Mantén los términos técnicos originales (en inglés si el material los usa) también en la versión española.
@@ -332,8 +340,40 @@ Devuelve SOLO JSON:
     title = j.get("title_es") or f"La historia de {t['name']}"
     page = _page(title, _describe(t) + (f" · {scope}" if scope else ""), body, script).replace("</style>", STORY_CSS + "</style>", 1)
     p = _write(t, "historia", title, page)
-    return (f"Historia de {len(j.get('chapters') or [])} capítulos abierta en Edge ({p.name}), en español e inglés "
-            f"(botón arriba para cambiar). {j.get('spoken', '')}")
+    chs = j.get("chapters") or []
+    t["story"] = {"chapters": chs, "i": 0, "title": title, "file": str(p), "intro_es": j.get("intro_es", ""), "intro_en": j.get("intro_en", "")}
+    st = _state()
+    st["topics"][t["name"]] = t
+    _save(st)
+    head = (f"Historia de {len(chs)} capítulos lista y abierta en Edge ({p.name}), en español e inglés. ")
+    if not narrate or not chs:
+        return head + str(j.get("spoken", ""))
+    return head + _narrate(t, 0, lang, intro=True)
+
+
+def _narrate(t: dict, i: int, lang: str = "es", intro: bool = False) -> str:
+    """Hands ONE chapter to ZAR to tell aloud (the live voice model narrates it)."""
+    sto = t.get("story") or {}
+    chs = sto.get("chapters") or []
+    if not chs:
+        return "Todavía no hay ninguna historia de este tema. Pídeme que te cuente el cuaderno como una historia."
+    if i >= len(chs):
+        return "Ya te he contado todos los capítulos. Ofrece hacer un test o un examen oral para comprobar lo que recuerda."
+    i = max(0, i)
+    sto["i"] = i
+    c = chs[i]
+    en = lang.lower().startswith("en")
+    text = c.get("story_en" if en else "story_es") or c.get("story_es") or ""
+    keys = c.get("keys_en" if en else "keys_es") or []
+    pre = (sto.get("intro_en" if en else "intro_es") or "") if intro and i == 0 else ""
+    return (f"NARRA AHORA EN VOZ ALTA el capítulo {i + 1} de {len(chs)} ({c.get('title_en' if en else 'title_es', '')}) "
+            f"{'en inglés' if en else 'en español'}, como un narrador de pódcast que engancha: con emoción, ritmo y pausas, "
+            "sin decir que estás leyendo, sin saltarte datos (fechas, artículos, casos, nombres exactos) y sin añadir nada inventado. "
+            "Al terminar di en una frase las claves del capítulo y pregunta si sigue con el siguiente; si dice que sí "
+            "(o «sigue», «continúa»), llama a study action=story_next. Si te interrumpe con una pregunta, respóndela y luego "
+            "ofrece seguir donde ibas.\n\n"
+            + (f"[INTRO] {pre}\n\n" if pre else "")
+            + f"[CAPÍTULO {i + 1}] {text}\n\n[CLAVES] " + " · ".join(keys))
 
 
 def make_summary(t: dict, focus: str = "", length: str = "completo") -> str:
@@ -639,7 +679,29 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
         if act == "summary":
             return make_summary(t, a.get("focus", "") or a.get("scope", ""), a.get("length") or "completo")
         if act in ("story", "historia"):
-            return make_story(t, a.get("scope") or a.get("focus", ""), a.get("style", ""))
+            narr = a.get("read_aloud", True) is not False
+            args = (t, a.get("scope") or a.get("focus", ""), a.get("style", ""))
+            if speak is None:
+                return make_story(*args, narrate=narr, lang=a.get("lang") or "es")
+            import threading
+
+            def work():
+                try:
+                    r = make_story(*args, narrate=narr, lang=a.get("lang") or "es")
+                    speak("[SISTEMA — la historia que pidió el usuario ya está lista] " + r)
+                except Exception as e:
+                    speak(f"[SISTEMA] No se pudo preparar la historia: {e}. Díselo al usuario en una frase.")
+            threading.Thread(target=work, daemon=True, name="zar-story").start()
+            return ("Estoy preparando la historia completa en segundo plano (tarda unos 2–5 minutos porque es larga y en dos idiomas). "
+                    "Díselo al usuario en una frase y que mientras tanto puede seguir hablándote; en cuanto esté lista empezarás a contarla.")
+        if act in ("story_next", "story_repeat", "story_chapter"):
+            sto = t.get("story") or {}
+            i = int(sto.get("i", 0))
+            i = (int(a["chapter"]) - 1) if a.get("chapter") else (i + 1 if act == "story_next" else i)
+            r = _narrate(t, i, a.get("lang") or "es")
+            st["topics"][t["name"]] = t
+            _save(st)
+            return r
         if act == "quiz":
             return make_quiz(t, n or 15, diff, a.get("types", ""))
         if act == "exam":
@@ -668,7 +730,8 @@ STUDY_DECLARATION = {
         "set_topic (subject, topic, level e.g. '2º Bachillerato', 'universidad 1º', exam_date YYYY-MM-DD) when they say what they "
         "study; add_material (file name) when they mention notes/temario/PDF/slides/photos; plan (study plan until the exam); "
         "summary (professional summary); story (tells the material — or a part of it given in scope, e.g. 'from the start up to Institutional Writers II' — "
-        "COMPLETE as an engaging story, in Spanish AND English, opened in Edge); quiz (interactive test in Edge); exam (printable mock exam with answer key); "
+        "COMPLETE as an engaging story, in Spanish AND English, opened in Edge, and returns chapter 1 for YOU to narrate aloud; "
+        "story_next / story_repeat / story_chapter(chapter) give the next / same / a given chapter to narrate); quiz (interactive test in Edge); exam (printable mock exam with answer key); "
         "flashcards (cards + Anki); oral_quiz (question bank for YOU to ask aloud one by one and correct); "
         "report (after an oral quiz, or when they ask to send their progress/results to their study chat: pass score, weak, failed, strong — "
         "it copies a report and opens their Claude study chat to paste it); notebooks (list the notebooks in Documentos\\ZAR\\Cuadernos; "
@@ -678,7 +741,7 @@ STUDY_DECLARATION = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
+            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
             "url": {"type": "STRING", "description": "Link of the study chat (set_chat)"},
             "score": {"type": "STRING", "description": "report: result, e.g. '6/10'"},
             "weak": {"type": "STRING", "description": "report: parts of the topic they got wrong"},
@@ -694,6 +757,9 @@ STUDY_DECLARATION = {
             "focus": {"type": "STRING", "description": "Part of the topic to focus on"},
             "scope": {"type": "STRING", "description": "Range of the material to cover, in the student's words (e.g. 'desde el inicio hasta Institutional Writers II')"},
             "style": {"type": "STRING", "description": "story: extra style wishes"},
+            "read_aloud": {"type": "BOOLEAN", "description": "story: false = only open it in Edge, don't narrate"},
+            "chapter": {"type": "INTEGER", "description": "story_chapter: chapter number to tell"},
+            "lang": {"type": "STRING", "description": "story narration language: es | en"},
             "types": {"type": "STRING", "description": "Question types wanted (test, desarrollo, problemas…)"},
             "notes": {"type": "STRING", "description": "Extra instructions from the student (teacher's style, what goes in the exam…)"},
         },
