@@ -31,7 +31,7 @@ CHISME = ("como un CAPÍTULO DE REALITY SHOW tipo «La isla de las tentaciones»
           "«¡fuertísimo!», «tía, no te vas a creer lo que pasó…», «y aquí viene lo fuerte…», «espérate, que esto se pone bueno…», "
           "con reacciones, drama y humor, tuteando y con mucho ritmo, pero con TODOS los datos exactos del temario (fechas, "
           "artículos, secciones, casos y quién ganó), sin inventar nada jurídico")
-STUDY_MODELS = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-flash-latest"]
+STUDY_MODELS = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-pro"]   # fast first (Pro's free quota is tiny)
 STATE_FILE = documents._base_dir() / "memory" / "study.json"
 
 
@@ -187,7 +187,8 @@ def _generate(t: dict, task: str) -> dict:
                "sin salirte del tema. ")
             + f"Escribe en {lang}. Nada de contenido superficial ni de relleno: calidad de profesor de verdad.\n\n")
     contents = parts + [head + task]
-    cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4, max_output_tokens=60000)
+    cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4, max_output_tokens=60000,
+                                      http_options=types.HttpOptions(timeout=420_000))
     last = None
     for model in STUDY_MODELS:
         try:
@@ -195,7 +196,7 @@ def _generate(t: dict, task: str) -> dict:
             return documents._parse_json(r.text or "{}")
         except Exception as e:
             last = e
-            print(f"[ZAR] Estudio: {model} no pudo ({str(e)[:120]})")
+            _log(f"{model} no pudo ({str(e)[:300]})")
     raise RuntimeError(f"Gemini no respondió: {last}")
 
 
@@ -309,28 +310,7 @@ body.en .es,body.es .en{display:none}
 """
 
 
-def make_story(t: dict, scope: str = "", style: str = "", narrate: bool = True, lang: str = "es") -> str:
-    """The material told as an engaging story, complete, in Spanish AND English (button to switch)."""
-    task = f"""Cuenta {('esta parte del material: ' + scope) if scope else 'todo el material del tema'} COMPLETA, en orden, como una HISTORIA
-que ENGANCHE a escucharla, como un gran narrador de pódcast o de documental: empieza cada capítulo con un gancho (una escena, una pregunta,
-un misterio), sitúa al oyente en el lugar y la época, presenta a los personajes (reyes, jueces, autores, partes de los casos) con vida, crea
-tensión (¿quién ganará?, ¿qué decidirá el tribunal?), usa comparaciones sencillas para lo difícil, háblale al oyente de tú y termina cada
-capítulo con un pequeño cliffhanger que conecte con el siguiente. Puedes dramatizar escenas con frases breves, pero SIN inventar datos,
-decisiones ni citas: las citas reales del material, literales. Está pensada para ESCUCHARSE en voz alta: frases claras y con ritmo,
-cada capítulo de 350–650 palabras.
-No te saltes nada importante: cada apartado del material entre el inicio y el final indicados debe aparecer, con sus conceptos, artículos,
-secciones de leyes, casos (hechos, decisión y por qué), autores y fechas EXACTOS como aparecen en el material. Nada inventado.
-{('Estilo pedido: ' + style + '. ') if style else ''}Cuéntalo {CHISME if (not style or any(k in style.lower() for k in ('chisme', 'cotilleo', 'reality', 'isla'))) else 'con ese estilo'}.
-Mantén los términos técnicos originales (en inglés si el material los usa) también en la versión española.
-Escribe DOS versiones completas y equivalentes: español e inglés.
-Divide la historia en capítulos (uno por cada lecture/apartado del material). Al final de cada capítulo, 3-6 "claves para el examen".
-Devuelve SOLO JSON:
-{{"title_es":"...","title_en":"...","intro_es":"...","intro_en":"...",
- "chapters":[{{"title_es":"...","title_en":"...","story_es":"párrafos separados por \\n\\n","story_en":"paragraphs separated by \\n\\n",
-   "keys_es":["..."],"keys_en":["..."]}}],
- "epilogue_es":"...","epilogue_en":"...","spoken":"2 frases para decir en voz alta al entregarla (en español)"}}"""
-    j = _generate(t, task)
-
+def _story_page(t: dict, j: dict, scope: str = "") -> str:
     def paras(txt):
         return "".join(f"<p>{_e(x.strip())}</p>" for x in str(txt or "").split("\n") if x.strip())
     body = ("<div class='lang noprint'><button id='bes' class='on'>Español</button><button id='ben'>English</button></div>"
@@ -347,16 +327,94 @@ Devuelve SOLO JSON:
               "ben.onclick=()=>{document.body.className='en';ben.classList.add('on');bes.classList.remove('on')};")
     title = j.get("title_es") or f"La historia de {t['name']}"
     page = _page(title, _describe(t) + (f" · {scope}" if scope else ""), body, script).replace("</style>", STORY_CSS + "</style>", 1)
+    return page
+
+
+def make_story(t: dict, scope: str = "", style: str = "", narrate: bool = True, lang: str = "es") -> str:
+    """The material told as an engaging story, complete, in Spanish AND English (button to switch)."""
+    task = f"""Cuenta {('esta parte del material: ' + scope) if scope else 'todo el material del tema'} COMPLETA, en orden, como una HISTORIA
+que ENGANCHE a escucharla, como un gran narrador de pódcast o de documental: empieza cada capítulo con un gancho (una escena, una pregunta,
+un misterio), sitúa al oyente en el lugar y la época, presenta a los personajes (reyes, jueces, autores, partes de los casos) con vida, crea
+tensión (¿quién ganará?, ¿qué decidirá el tribunal?), usa comparaciones sencillas para lo difícil, háblale al oyente de tú y termina cada
+capítulo con un pequeño cliffhanger que conecte con el siguiente. Puedes dramatizar escenas con frases breves, pero SIN inventar datos,
+decisiones ni citas: las citas reales del material, literales. Está pensada para ESCUCHARSE en voz alta: frases claras y con ritmo,
+cada capítulo de 350–650 palabras.
+No te saltes nada importante: cada apartado del material entre el inicio y el final indicados debe aparecer, con sus conceptos, artículos,
+secciones de leyes, casos (hechos, decisión y por qué), autores y fechas EXACTOS como aparecen en el material. Nada inventado.
+{('Estilo pedido: ' + style + '. ') if style else ''}Cuéntalo {CHISME if (not style or any(k in style.lower() for k in ('chisme', 'cotilleo', 'reality', 'isla'))) else 'con ese estilo'}.
+Mantén los términos técnicos originales (en inglés si el material los usa) también en la versión española.
+Escríbela en ESPAÑOL (la versión en inglés se hace después).
+Divide la historia en capítulos (uno por cada lecture/apartado del material). Al final de cada capítulo, 3-6 "claves para el examen".
+Devuelve SOLO JSON:
+{{"title_es":"...","intro_es":"...",
+ "chapters":[{{"title_es":"...","story_es":"párrafos separados por \\n\\n","keys_es":["..."]}}],
+ "epilogue_es":"...","spoken":"2 frases para decir en voz alta al entregarla (en español)"}}"""
+    j = _generate(t, task)
+    page = _story_page(t, j, scope)
+
+    title = j.get("title_es") or f"La historia de {t['name']}"
     p = _write(t, "historia", title, page)
     chs = j.get("chapters") or []
     t["story"] = {"chapters": chs, "i": 0, "title": title, "file": str(p), "style": style, "intro_es": j.get("intro_es", ""), "intro_en": j.get("intro_en", "")}
     st = _state()
     st["topics"][t["name"]] = t
     _save(st)
-    head = (f"Historia de {len(chs)} capítulos lista y abierta en Edge ({p.name}), en español e inglés. ")
+    import threading
+    threading.Thread(target=_translate_story, args=(t["name"], j, scope, p), daemon=True, name="zar-story-en").start()
+    head = (f"Historia de {len(chs)} capítulos lista y abierta en Edge ({p.name}); la versión en inglés se añade en unos minutos. ")
     if not narrate or not chs:
         return head + str(j.get("spoken", ""))
     return head + _narrate(t, 0, lang, intro=True)
+
+
+def _translate_story(topic: str, j: dict, scope: str, path: Path):
+    """English version of the story (no materials needed: it translates the Spanish one), then the page is updated."""
+    try:
+        from google.genai import types
+        client = documents._gemini()
+        src = json.dumps({"title_es": j.get("title_es"), "intro_es": j.get("intro_es"), "epilogue_es": j.get("epilogue_es"),
+                          "chapters": [{"title_es": c.get("title_es"), "story_es": c.get("story_es"), "keys_es": c.get("keys_es")}
+                                       for c in j.get("chapters") or []]}, ensure_ascii=False)
+        prompt = ("Translate this study story into natural, lively British English, keeping the same gossip/reality-show tone, "
+                  "every fact, date, section and case name exactly, and the paragraph breaks. Return ONLY JSON with the same structure "
+                  "but keys ending in _en (title_en, intro_en, epilogue_en, chapters[].title_en/story_en/keys_en).\n\n" + src)
+        cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3, max_output_tokens=60000)
+        r = None
+        for model in STUDY_MODELS:
+            try:
+                r = client.models.generate_content(model=model, contents=[prompt], config=cfg)
+                break
+            except Exception as e:
+                _log(f"traducción {model}: {e}")
+        if r is None:
+            return
+        en = documents._parse_json(r.text or "{}")
+        for k in ("title_en", "intro_en", "epilogue_en"):
+            j[k] = en.get(k, "")
+        for c, ce in zip(j.get("chapters") or [], en.get("chapters") or []):
+            for k in ("title_en", "story_en", "keys_en"):
+                c[k] = ce.get(k, "")
+        st = _state()
+        t = _topic(st, topic)
+        if t is not None:
+            path.write_text(_story_page(t, j, scope), encoding="utf-8")
+            if t.get("story"):
+                t["story"]["chapters"] = j.get("chapters") or []
+            _save(st)
+        _log("historia: versión en inglés añadida")
+    except Exception as e:
+        _log(f"traducción falló: {e}")
+
+
+def _log(msg: str):
+    print(f"[ZAR] Estudio: {msg}")
+    try:
+        lf = documents._base_dir() / "memory" / "study_log.txt"
+        lf.parent.mkdir(parents=True, exist_ok=True)
+        with lf.open("a", encoding="utf-8") as f:
+            f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}  {msg}\n")
+    except Exception:
+        pass
 
 
 def _narrate(t: dict, i: int, lang: str = "es", intro: bool = False) -> str:
@@ -584,9 +642,39 @@ document.getElementById('rep').onclick=()=>{const t=report();let ok=false;
 
 
 # ───────────────────────── tool ─────────────────────────
+_HEAVY = {"plan", "summary", "quiz", "exam", "flashcards", "story", "historia"}
+_JOBS: dict[str, float] = {}
+_WHAT = {"plan": "el plan de estudio", "summary": "el resumen", "quiz": "el test", "exam": "el examen de simulacro",
+         "flashcards": "las tarjetas", "story": "la historia", "historia": "la historia"}
+
+
 def study_tool(parameters: dict, player=None, speak=None) -> str:
     a = parameters or {}
     act = (a.get("action") or "").lower()
+    if act in _HEAVY and speak is not None:
+        # long jobs run in the background: the voice chat never waits (or loses the result if the connection renews)
+        import threading
+        import time as _t
+        if _t.time() - _JOBS.get(act, 0) < 600:
+            return f"Ya estoy preparando {_WHAT[act]}; díselo y que en cuanto esté te aviso."
+        _JOBS[act] = _t.time()
+
+        def job():
+            t0 = _t.time()
+            try:
+                r = study_tool(a, player, None)
+            except Exception as e:
+                r = f"No he podido prepararlo: {e}"
+            finally:
+                _JOBS.pop(act, None)
+            _log(f"{act} terminado en {int(_t.time() - t0)} s: {r[:160]}")
+            ok = not r.startswith(("No he podido", "Primero dime", "No hay"))
+            speak((f"[SISTEMA — {_WHAT[act]} que pidió el usuario ya está listo] " if ok else
+                   f"[SISTEMA — falló {_WHAT[act]}: díselo al usuario en una frase y ofrece reintentar] ") + r)
+        threading.Thread(target=job, daemon=True, name=f"zar-{act}").start()
+        mins = "2–4 minutos" if act in ("story", "historia") else "1–2 minutos"
+        return (f"Preparando {_WHAT[act]} en segundo plano (unos {mins}). Díselo al usuario en UNA frase y sigue atento: "
+                "puede seguir hablándote mientras tanto; cuando esté listo te llegará un aviso del sistema.")
     st = _state()
     try:
         if act == "set_topic":
