@@ -32,7 +32,7 @@ CHISME = ("como un CAPÍTULO DE REALITY SHOW tipo «La isla de las tentaciones»
           "«¡fuertísimo!», «tía, no te vas a creer lo que pasó…», «y aquí viene lo fuerte…», «espérate, que esto se pone bueno…», "
           "con reacciones, drama y humor, tuteando y con mucho ritmo, pero con TODOS los datos exactos del temario (fechas, "
           "artículos, secciones, casos y quién ganó), sin inventar nada jurídico")
-STUDY_MODELS = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-3.8-flash", "gemini-flash-latest"]   # retried once: JSON sometimes comes back broken
+STUDY_MODELS = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-flash"]
 STATE_FILE = documents._base_dir() / "memory" / "study.json"
 
 
@@ -252,7 +252,7 @@ def _generate(t: dict, task: str) -> dict:
                                       http_options=types.HttpOptions(timeout=420_000))
     last = None
     import time as _t
-    tried_busy = set()
+    tried_busy_count: dict = {}
     queue_ = list(STUDY_MODELS)
     while queue_:
         model = queue_.pop(0)
@@ -264,10 +264,12 @@ def _generate(t: dict, task: str) -> dict:
             except Exception:
                 return _repair_json(txt)
         except Exception as e:
-            if any(k in str(e) for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded")) and model not in tried_busy:
-                tried_busy.add(model)          # Google is busy for a moment: wait and try the same model once more
-                _log(f"{model} saturado, reintento en 6 s")
-                _t.sleep(6)
+            busy_n = tried_busy_count.get(model, 0)
+            if any(k in str(e) for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded")) and busy_n < 2:
+                tried_busy_count[model] = busy_n + 1   # Google is busy for a moment: wait and try the same model again
+                wait = (8, 20)[busy_n]
+                _log(f"{model} saturado, reintento en {wait} s")
+                _t.sleep(wait)
                 queue_.insert(0, model)
                 continue
             last = e
@@ -443,49 +445,107 @@ def _story_page(t: dict, j: dict, scope: str = "") -> str:
     return page
 
 
+STORY_STYLE = """como una HISTORIA que ENGANCHE a escucharla: empieza cada capítulo con un gancho (una escena, una pregunta, un misterio),
+sitúa al oyente en el lugar y la época, presenta a los personajes con vida, crea tensión (¿quién ganará?, ¿qué decidirá el tribunal?),
+usa comparaciones sencillas para lo difícil, háblale al oyente de tú y termina cada capítulo con un pequeño cliffhanger. Puedes
+dramatizar escenas con frases breves, pero SIN inventar datos, decisiones ni citas: las citas reales del material, literales. Pensada para
+ESCUCHARSE en voz alta: frases claras y con ritmo, 350–650 palabras por capítulo. Mantén los términos técnicos originales (en inglés si el
+material los usa)."""
+STORY_BATCH = 3
+
+
+def _story_how(style: str) -> str:
+    return CHISME if (not style or any(k in style.lower() for k in ("chisme", "cotilleo", "reality", "isla"))) else style
+
+
+def _story_chapters(t: dict, outline: dict, a: int, b: int, style: str, en: bool) -> list:
+    """Writes chapters a..b-1 of the outline (a few per call, so answers are never cut off)."""
+    sfx = "_en" if en else "_es"
+    chs = outline.get("chapters") or []
+    plan = "\n".join(f"{k + 1}. {c.get('title' + sfx, '')} — cubre: {c.get('covers', '')}" for k, c in enumerate(chs))
+    task = (f"Estás escribiendo, por partes, una historia del material contada {_story_how(style)}, {STORY_STYLE}\n"
+            f"Índice completo de la historia:\n{plan}\n\n"
+            f"Escribe AHORA SOLO los capítulos {a + 1} a {b}, siguiendo el índice: en cada uno cuenta COMPLETO lo que «cubre» (conceptos, "
+            "artículos, secciones, casos con hechos/decisión/por qué, autores y fechas EXACTOS del material), sin repetir lo de otros capítulos. "
+            + ("Escríbelos en INGLÉS (British English), con el tono de reality y chisme en inglés («girl, you won't believe what happened…»). "
+               if en else "Escríbelos en ESPAÑOL. ")
+            + 'Devuelve SOLO JSON: {"chapters":[{"n":1,"story":"párrafos separados por \\n\\n","keys":["3-6 claves para el examen"]}]}')
+    out = _generate(t, task).get("chapters") or []
+    res = []
+    for k in range(a, b):
+        c = next((x for x in out if int(x.get("n") or 0) == k + 1), None) or (out[k - a] if k - a < len(out) else None)
+        res.append(c or {})
+    return res
+
+
 def make_story(t: dict, scope: str = "", style: str = "", narrate: bool = True, lang: str = "es") -> str:
-    """The material told as an engaging story, complete, in Spanish AND English (button to switch)."""
+    """The material told as an engaging story, in parts: first the outline and the first chapters (so ZAR starts telling it
+    quickly), the rest is written in the background while it tells it; then the other language."""
     en = str(lang or "").lower().startswith(("en", "ing")) or _is_en(t)
     lang = "en" if en else "es"
-    task = f"""Cuenta {('esta parte del material: ' + scope) if scope else 'todo el material del tema'} COMPLETA, en orden, como una HISTORIA
-que ENGANCHE a escucharla, como un gran narrador de pódcast o de documental: empieza cada capítulo con un gancho (una escena, una pregunta,
-un misterio), sitúa al oyente en el lugar y la época, presenta a los personajes (reyes, jueces, autores, partes de los casos) con vida, crea
-tensión (¿quién ganará?, ¿qué decidirá el tribunal?), usa comparaciones sencillas para lo difícil, háblale al oyente de tú y termina cada
-capítulo con un pequeño cliffhanger que conecte con el siguiente. Puedes dramatizar escenas con frases breves, pero SIN inventar datos,
-decisiones ni citas: las citas reales del material, literales. Está pensada para ESCUCHARSE en voz alta: frases claras y con ritmo,
-cada capítulo de 350–650 palabras.
-No te saltes nada importante: cada apartado del material entre el inicio y el final indicados debe aparecer, con sus conceptos, artículos,
-secciones de leyes, casos (hechos, decisión y por qué), autores y fechas EXACTOS como aparecen en el material. Nada inventado.
-{('Estilo pedido: ' + style + '. ') if style else ''}Cuéntalo {CHISME if (not style or any(k in style.lower() for k in ('chisme', 'cotilleo', 'reality', 'isla'))) else 'con ese estilo'}.
-Mantén los términos técnicos originales (en inglés si el material los usa) también en la versión española.
-{{LANG_LINE}}
-Divide la historia en capítulos (uno por cada lecture/apartado del material). Al final de cada capítulo, 3-6 "claves para el examen".
-Devuelve SOLO JSON:
-{{"title{{SFX}}":"...","intro{{SFX}}":"...",
- "chapters":[{{"title{{SFX}}":"...","story{{SFX}}":"párrafos separados por \\n\\n","keys{{SFX}}":["..."]}}],
- "epilogue{{SFX}}":"...","spoken":"2 frases para decir en voz alta al entregarla (en español)"}}"""
-    task = task.replace("{LANG_LINE}", ("Escríbela ENTERA en INGLÉS (British English), con el mismo tono de reality y chisme pero en inglés "
-                                        "(«girl, you won't believe what happened…»); la versión española se hace después." if en else
-                                        "Escríbela en ESPAÑOL (la versión en inglés se hace después).")).replace("{SFX}", "_en" if en else "_es")
-    j = _generate(t, task)
-    j["_lang"] = lang
-    page = _story_page(t, j, scope)
-
+    sfx = "_en" if en else "_es"
+    otask = (f"Vas a contar {('esta parte del material: ' + scope) if scope else 'todo el material del tema'} como una historia por capítulos. "
+             "Primero haz SOLO el ÍNDICE: un capítulo por cada lecture/apartado del material, en orden, sin saltarte ninguno entre el inicio y el "
+             "final indicados (normalmente 8–20 capítulos). Para cada capítulo, en «covers», enumera con precisión qué apartados, conceptos, "
+             "artículos, secciones, casos y autores del material debe contar. "
+             + ("Títulos e intro en INGLÉS. " if en else "Títulos e intro en ESPAÑOL. ")
+             + f"La intro, 2–3 frases {_story_how(style)}. "
+             + 'Devuelve SOLO JSON: {"title' + sfx + '":"...","intro' + sfx + '":"...","chapters":[{"title' + sfx
+             + '":"...","covers":"..."}],"spoken":"1 frase en español para decir al empezar"}')
+    outline = _generate(t, otask)
+    chs = [c for c in (outline.get("chapters") or []) if c.get("title" + sfx)] or [{"title" + sfx: t["name"], "covers": "todo"}]
+    outline["chapters"] = chs
+    first = _story_chapters(t, outline, 0, min(STORY_BATCH, len(chs)), style, en)
+    for c, w in zip(chs, first):
+        c["story" + sfx], c["keys" + sfx] = w.get("story", ""), w.get("keys") or []
+    j = {"title" + sfx: outline.get("title" + sfx, ""), "intro" + sfx: outline.get("intro" + sfx, ""), "chapters": chs, "_lang": lang}
     title = j.get("title_es") or j.get("title_en") or f"La historia de {t['name']}"
-    p = _write(t, "historia", title, page)
-    chs = j.get("chapters") or []
+    p = _write(t, "historia", title, _story_page(t, j, scope))
     t["story"] = {"chapters": chs, "i": 0, "title": title, "file": str(p), "style": style, "lang": lang,
-                  "intro_es": j.get("intro_es", ""), "intro_en": j.get("intro_en", "")}
+                  "intro_es": j.get("intro_es", ""), "intro_en": j.get("intro_en", ""), "total": len(chs)}
     st = _state()
     st["topics"][t["name"]] = t
     _save(st)
     import threading
-    threading.Thread(target=_translate_story, args=(t["name"], j, scope, p, "en" if en else "es"), daemon=True, name="zar-story-tr").start()
-    head = (f"Historia de {len(chs)} capítulos lista y abierta en Edge ({p.name}); la versión en "
-            f"{'español' if en else 'inglés'} se añade en unos minutos. ")
-    if not narrate or not chs:
-        return head + str(j.get("spoken", ""))
+    threading.Thread(target=_finish_story, args=(dict(t), j, outline, scope, p, style, en), daemon=True, name="zar-story-rest").start()
+    head = (f"Historia de {len(chs)} capítulos empezada y abierta en Edge ({p.name}); los siguientes capítulos y la versión en "
+            f"{'español' if en else 'inglés'} se van añadiendo mientras la cuentas. ")
+    if not narrate:
+        return head + str(outline.get("spoken", ""))
     return head + _narrate(t, 0, lang, intro=True)
+
+
+def _finish_story(t: dict, j: dict, outline: dict, scope: str, path: Path, style: str, en: bool):
+    sfx, other = ("_en", "_es") if en else ("_es", "_en")
+    chs = j["chapters"]
+
+    def publish():
+        st = _state()
+        tt = _topic(st, t["name"])
+        if tt is not None and tt.get("story") and tt["story"].get("file") == str(path):
+            tt["story"]["chapters"] = chs
+            path.write_text(_story_page(tt, j, scope), encoding="utf-8")
+            _save(st)
+    try:
+        for a in range(STORY_BATCH, len(chs), STORY_BATCH):
+            b = min(a + STORY_BATCH, len(chs))
+            try:
+                part = _story_chapters(t, outline, a, b, style, en)
+            except Exception as e:
+                _log(f"historia: capítulos {a + 1}-{b} fallaron ({e}); reintento")
+                part = _story_chapters(t, outline, a, b, style, en)
+            for c, w in zip(chs[a:b], part):
+                c["story" + sfx], c["keys" + sfx] = w.get("story", ""), w.get("keys") or []
+            publish()
+            _log(f"historia: capítulos {a + 1}-{b} escritos")
+        for c in chs:                                   # the other language, one chapter at a time (short answers)
+            _ensure_lang(c, other)
+        tr = {"title" + other: "", "intro" + other: ""}
+        j.update({k: v for k, v in tr.items() if not j.get(k)})
+        publish()
+        _log("historia: completa en los dos idiomas")
+    except Exception as e:
+        _log(f"historia: no pude terminarla: {e}")
 
 
 def _translate_story(topic: str, j: dict, scope: str, path: Path, src_lang: str = "es"):
@@ -1055,6 +1115,15 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             sto = t.get("story") or {}
             i = int(sto.get("i", 0))
             i = (int(a["chapter"]) - 1) if a.get("chapter") else (i + 1 if act == "story_next" else i)
+            import time as _t
+            for _ in range(45):                          # that chapter may still be being written: wait a little
+                chs_ = sto.get("chapters") or []
+                if i >= len(chs_) or chs_[i].get("story_es") or chs_[i].get("story_en"):
+                    break
+                _t.sleep(2)
+                st = _state()
+                t = _topic(st, t["name"]) or t
+                sto = t.get("story") or {}
             r = _narrate(t, i, a.get("lang") or "")
             st["topics"][t["name"]] = t
             _save(st)
