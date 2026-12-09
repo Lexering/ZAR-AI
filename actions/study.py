@@ -471,7 +471,7 @@ Devuelve SOLO JSON:
 
 
 QUESTION_RULES = """Reglas de calidad de las preguntas (obligatorias):
-- TODAS sobre el tema y su temario; repartidas entre todos los apartados (indica el apartado en "topic").
+- TODAS sobre el tema y su temario; repartidas entre TODOS los apartados y TODOS los materiales adjuntos (cuadernos incluidos), no solo uno (indica el apartado en "topic").
 - Nivel real de examen de {level}: nada de preguntas obvias. Mezcla niveles de Bloom: como mucho un 25 % de «recordar»;
   el resto «comprender», «aplicar», «analizar» y «evaluar» (casos prácticos, ejercicios, comparar, justificar, detectar errores).
 - Dificultad pedida: {difficulty}.
@@ -489,7 +489,13 @@ def _questions(t: dict, n: int, types_: str, difficulty: str, purpose: str) -> l
  "explanation":"...","points":1,"rubric":["criterio (puntos)"]}]}""")
     j = _generate(t, task)
     qs = [q for q in (j.get("questions") or []) if q.get("question")]
-    return qs, j.get("title")
+    for _ in range(2):                                   # the model sometimes returns fewer than asked
+        if len(qs) >= n:
+            break
+        more = _generate(t, task.replace(f"Crea {n} preguntas", f"Crea {n - len(qs)} preguntas NUEVAS (distintas de estas: "
+                                          + " | ".join(q["question"][:80] for q in qs) + ")"))
+        qs += [q for q in (more.get("questions") or []) if q.get("question")]
+    return qs[:n], j.get("title")
 
 
 def make_quiz(t: dict, n: int = 15, difficulty: str = "media-alta", types_: str = "") -> str:
@@ -521,23 +527,71 @@ document.getElementById('retry').onclick=()=>{only=new Set(Q.map((q,i)=>i).filte
     return f"Test de {len(qs)} preguntas sobre «{t['name']}» abierto en Edge ({p.name}). Corrige solo y explica cada respuesta."
 
 
+EXAM_JS = r"""
+const E=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function norm(s){return String(s||'').toLowerCase().replace(/^[a-d][\).:-]\s+/,'').replace(/[\s.]+$/,'').trim()}
+function isOk(q,o){const a=norm(q.answer),b=norm(o);if(!a||!b)return false;if(a===b)return true;
+ const L=String(q.answer||'').trim().toLowerCase().match(/^([a-d])(\)|\.|$)/);if(L&&q.options){const k='abcd'.indexOf(L[1]);if(norm(q.options[k])===b)return true}
+ return a.length>12&&(a.includes(b)||b.includes(a))}
+const pts=q=>+q.points||1, TOTAL=Q.reduce((s,q)=>s+pts(q),0);let got={},ans={},left=MIN*60,timer=null,ended=false;
+function draw(){let h='';Q.forEach((q,i)=>{h+=`<div class="card" id="q${i}"><span class="tag">${pts(q)} p</span>${q.topic?`<span class="tag">${E(q.topic)}</span>`:''}<h3>${i+1}. ${E(q.question)}</h3>`;
+ if(q.type==='mcq'||q.type==='tf'||(q.options||[]).length){const op=(q.options||[]).length?q.options:['Verdadero','Falso'];
+   op.forEach((o,k)=>h+=`<label class="opt" data-i="${i}" data-o="${E(o)}">${'abcd'[k]||''}) ${E(o)}</label>`)}
+ else h+=`<textarea data-i="${i}" placeholder="Escribe tu respuesta como en el examen…"></textarea><button class="btn sec noprint" data-show="${i}">Ver respuesta y corregirme</button><div class="selfgrade noprint" id="sg${i}"></div>`;
+ h+=`<div class="exp"><b>Respuesta:</b> ${E(q.answer)}${q.explanation?'<br>'+E(q.explanation):''}${(q.rubric||[]).length?'<br><b>Criterios de corrección:</b> '+q.rubric.map(E).join(' · '):''}</div></div>`});
+ document.getElementById('qs').innerHTML=h;
+ document.querySelectorAll('.opt').forEach(l=>l.onclick=()=>{const i=+l.dataset.i;if(ans[i]!==undefined||ended)return;ans[i]=l.dataset.o;const q=Q[i],ok=isOk(q,l.dataset.o);
+  got[i]=ok?pts(q):0;l.classList.add(ok?'ok':'bad');if(!ok)document.querySelectorAll(`.opt[data-i="${i}"]`).forEach(x=>{if(isOk(q,x.dataset.o))x.classList.add('ok')});
+  document.getElementById('q'+i).classList.add('show');score()});
+ document.querySelectorAll('[data-show]').forEach(b=>b.onclick=()=>{const i=+b.dataset.show,q=Q[i];document.getElementById('q'+i).classList.add('show');b.style.display='none';
+  const sg=document.getElementById('sg'+i);let opts=[];for(let v=0;v<=pts(q)+1e-9;v+=pts(q)>2?1:0.5)opts.push(v);
+  sg.innerHTML='<b>¿Cuántos puntos te pondrías?</b> '+opts.map(v=>`<button class="btn sec" data-g="${i}" data-v="${v}">${v}</button>`).join('');
+  sg.querySelectorAll('[data-g]').forEach(x=>x.onclick=()=>{got[i]=+x.dataset.v;ans[i]='__self';sg.querySelectorAll('button').forEach(y=>y.classList.toggle('on',y===x));score()})});
+ score()}
+function grade(){const g=Object.values(got).reduce((s,v)=>s+v,0);return [g,Math.round(g/TOTAL*100)/10]}
+function score(){const [g,n]=grade();const done=Object.keys(got).length;
+ document.getElementById('score').innerHTML=`<span>⏱ <b id="clock">${fmt(left)}</b></span> · Respondidas ${done}/${Q.length} · Puntos ${g}/${TOTAL} · <b>Nota ${(g/TOTAL*10).toFixed(1)}/10</b>`}
+function fmt(s){s=Math.max(0,s);return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
+function tick(){left--;const c=document.getElementById('clock');if(c)c.textContent=fmt(left);if(left<=0){clearInterval(timer);alert('¡Tiempo! Se acabó el examen.');finish()}}
+function finish(){ended=true;clearInterval(timer);document.querySelectorAll('.card').forEach(c=>c.classList.add('show'));
+ const [g]=grade();const n=(g/TOTAL*10).toFixed(1);document.getElementById('final').innerHTML=`<div class="box"><h2 style="margin:0">Nota final: ${n}/10</h2>${g}/${TOTAL} puntos · ${Object.keys(got).length}/${Q.length} preguntas respondidas. Las que no respondiste cuentan 0.</div>`;
+ document.getElementById('final').scrollIntoView({behavior:'smooth'})}
+document.getElementById('start').onclick=e=>{if(timer)return;timer=setInterval(tick,1000);e.target.textContent='Examen en marcha…'};
+document.getElementById('end').onclick=()=>{if(confirm('¿Entregar el examen y ver la nota?'))finish()};
+function report(){const [g]=grade();const fails=[],topics={};Q.forEach((q,i)=>{if(got[i]!==undefined&&got[i]>=pts(q))return;
+ fails.push(`- ${q.question}\n  Correcta: ${q.answer}`);topics[q.topic||'general']=(topics[q.topic||'general']||0)+1});
+ return `Informe de estudio de ZAR — ${new Date().toLocaleString()}\n${META}\nExamen de simulacro: ${(g/TOTAL*10).toFixed(1)}/10 (${g}/${TOTAL} puntos)`+
+  (Object.keys(topics).length?`\nApartados donde fallo: ${Object.keys(topics).join(', ')}`:'')+(fails.length?`\nPreguntas falladas o incompletas:\n${fails.join('\n')}`:'')+
+  `\nPor favor, refuerza esos puntos en mi cuaderno de este tema y dime qué repasar antes del examen.`}
+document.getElementById('rep').onclick=()=>{const t=report();try{const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}catch(e){}
+ document.getElementById('rep').textContent='Informe copiado ✓';if(CHAT)window.open(CHAT,'_blank')};
+draw();
+"""
+EXAM_CSS = """.score{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.selfgrade{margin-top:8px}.selfgrade .btn{padding:6px 12px}
+.selfgrade .btn.on{background:var(--acc);color:#fff}@media print{.exp{display:block!important}.score{display:none}}"""
+
+
 def make_exam(t: dict, n: int = 0, minutes: int = 60, fmt: str = "") -> str:
-    qs, title = _questions(t, n or 10, fmt or "como un examen real del nivel: algunas de test, preguntas cortas, 2-3 de desarrollo y, si la asignatura lo tiene, problemas/ejercicios prácticos; puntúa sobre 10",
+    """Interactive mock exam: answer on the page, instant correction of test questions, self-marking of open ones with
+    the model answer and marking criteria, timer and final mark out of 10 (also printable with the answer key)."""
+    n = n or 20
+    qs, title = _questions(t, n, fmt or "como un examen real del nivel: mayoría de test (mcq) y verdadero/falso (tf), algunas de respuesta corta "
+                           "(short) y 2-3 de desarrollo o casos prácticos (long/problem) con más puntos; puntúa sobre 10",
                            "alta, como un examen real", f"un EXAMEN DE SIMULACRO de {minutes} minutos")
-    total = sum(float(q.get("points") or 1) for q in qs) or 1
-    body = (f"<div class='card'><b>Duración:</b> {minutes} min · <b>Puntuación total:</b> {total:g} · Responde en folio aparte. "
-            f"Lee todas las preguntas antes de empezar.</div>")
-    for i, q in enumerate(qs, 1):
-        body += f"<div class='card'><b>{i}.</b> ({_e(q.get('points') or 1)} p) {_e(q.get('question'))}"
-        if q.get("options"):
-            body += "<ol type='a'>" + "".join(f"<li>{_e(o)}</li>" for o in q["options"]) + "</ol>"
-        body += "</div>"
-    body += "<div class='key'><h2>Solucionario y criterios de corrección</h2>" + "".join(
-        f"<div class='card'><b>{i}.</b> {_e(q.get('answer'))}<br><span style='color:#5d5868'>{_e(q.get('explanation'))}</span>"
-        + (("<br><b>Criterios:</b> " + " · ".join(_e(r) for r in q.get('rubric') or [])) if q.get("rubric") else "") + "</div>"
-        for i, q in enumerate(qs, 1)) + "</div>"
-    p = _write(t, "examen", title or "Examen", _page(title or f"Examen: {t['name']}", _describe(t), body))
-    return f"Examen de simulacro ({len(qs)} preguntas, {minutes} min) abierto en Edge ({p.name}); el solucionario va al final."
+    data = json.dumps(qs, ensure_ascii=False).replace("</", "<\\/")
+    body = ("<div class='score noprint' id='score'></div>"
+            f"<div class='card noprint'>Tienes <b>{minutes} minutos</b>. Pulsa «Empezar» para poner el cronómetro. Las preguntas de test se "
+            "corrigen al momento; en las de desarrollo escribe tu respuesta, mira la respuesta modelo con sus criterios y ponte la nota."
+            "<br><button class='btn' id='start'>Empezar (cronómetro)</button></div>"
+            "<div id='qs'></div><div id='final'></div><div class='noprint'><button class='btn' id='end'>Entregar examen y ver la nota</button>"
+            "<button class='btn sec' id='rep'>Copiar informe para mi chat de estudios</button></div>")
+    script = ("const Q=%s, MIN=%d, META=%s, CHAT=%s;" % (data, int(minutes), json.dumps(_describe(t), ensure_ascii=False),
+                                                     json.dumps(_state().get("chat_url") or ""))) + EXAM_JS
+    page = _page(title or f"Examen de simulacro: {t['name']}", _describe(t) + f" · {len(qs)} preguntas · {minutes} min", body, script)
+    page = page.replace("</style>", EXAM_CSS + "</style>", 1)
+    p = _write(t, "examen", title or "Examen", page)
+    return (f"Examen de simulacro interactivo ({len(qs)} preguntas, {minutes} min) abierto en Edge ({p.name}): responde en la "
+            "página, se corrige al momento y al entregar te da la nota sobre 10.")
 
 
 def make_flashcards(t: dict, n: int = 30) -> str:
