@@ -2547,8 +2547,9 @@ class JarvisLive:
             if self._echo_gain * out_now < 60 and self._spk_floor < 40:
                 # Windows / the sound card already removes ZAR's own voice from the mic (the mic reads ~0 while it talks):
                 # then any real voice is you, even if you speak softly → threshold from YOUR normal voice level
-                threshold = max(70.0, self._spk_floor * 6.0, self._echo_gain * out_now * 2.5,
-                                min(self._speech_rms * 0.35, 600.0))
+                # (while ZAR talks Windows also turns YOUR voice down: ~1/3 of your normal level reaches the mic)
+                threshold = max(50.0, self._spk_floor * 8.0, self._echo_gain * out_now * 2.5,
+                                min(self._speech_rms * 0.12, 120.0))
             self._cur_thr = threshold
             self._vmax = max(getattr(self, "_vmax", 0.0), rms)
 

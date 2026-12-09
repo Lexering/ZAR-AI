@@ -362,16 +362,20 @@ def _story_page(t: dict, j: dict, scope: str = "") -> str:
     if j.get("epilogue_es") or j.get("epilogue_en"):
         body += (f"<h2><span class='es'>Epílogo</span><span class='en'>Epilogue</span></h2>"
                  f"<div class='es'>{paras(j.get('epilogue_es'))}</div><div class='en'>{paras(j.get('epilogue_en'))}</div>")
-    script = ("document.body.classList.add('es');"
+    prim = "en" if (j.get("chapters") or [{}])[0].get("story_en") and not (j.get("chapters") or [{}])[0].get("story_es") else \
+        ("en" if j.get("_lang") == "en" else "es")
+    script = (f"document.body.classList.add('{prim}');" + (f"ben.classList.add('on');bes.classList.remove('on');" if prim == "en" else "") +
               "bes.onclick=()=>{document.body.className='es';bes.classList.add('on');ben.classList.remove('on')};"
               "ben.onclick=()=>{document.body.className='en';ben.classList.add('on');bes.classList.remove('on')};")
-    title = j.get("title_es") or f"La historia de {t['name']}"
+    title = j.get("title_es") or j.get("title_en") or f"La historia de {t['name']}"
     page = _page(title, _describe(t) + (f" · {scope}" if scope else ""), body, script).replace("</style>", STORY_CSS + "</style>", 1)
     return page
 
 
 def make_story(t: dict, scope: str = "", style: str = "", narrate: bool = True, lang: str = "es") -> str:
     """The material told as an engaging story, complete, in Spanish AND English (button to switch)."""
+    en = str(lang or "").lower().startswith(("en", "ing")) or _is_en(t)
+    lang = "en" if en else "es"
     task = f"""Cuenta {('esta parte del material: ' + scope) if scope else 'todo el material del tema'} COMPLETA, en orden, como una HISTORIA
 que ENGANCHE a escucharla, como un gran narrador de pódcast o de documental: empieza cada capítulo con un gancho (una escena, una pregunta,
 un misterio), sitúa al oyente en el lugar y la época, presenta a los personajes (reyes, jueces, autores, partes de los casos) con vida, crea
@@ -383,41 +387,49 @@ No te saltes nada importante: cada apartado del material entre el inicio y el fi
 secciones de leyes, casos (hechos, decisión y por qué), autores y fechas EXACTOS como aparecen en el material. Nada inventado.
 {('Estilo pedido: ' + style + '. ') if style else ''}Cuéntalo {CHISME if (not style or any(k in style.lower() for k in ('chisme', 'cotilleo', 'reality', 'isla'))) else 'con ese estilo'}.
 Mantén los términos técnicos originales (en inglés si el material los usa) también en la versión española.
-Escríbela en ESPAÑOL (la versión en inglés se hace después).
+{{LANG_LINE}}
 Divide la historia en capítulos (uno por cada lecture/apartado del material). Al final de cada capítulo, 3-6 "claves para el examen".
 Devuelve SOLO JSON:
-{{"title_es":"...","intro_es":"...",
- "chapters":[{{"title_es":"...","story_es":"párrafos separados por \\n\\n","keys_es":["..."]}}],
- "epilogue_es":"...","spoken":"2 frases para decir en voz alta al entregarla (en español)"}}"""
+{{"title{{SFX}}":"...","intro{{SFX}}":"...",
+ "chapters":[{{"title{{SFX}}":"...","story{{SFX}}":"párrafos separados por \\n\\n","keys{{SFX}}":["..."]}}],
+ "epilogue{{SFX}}":"...","spoken":"2 frases para decir en voz alta al entregarla (en español)"}}"""
+    task = task.replace("{LANG_LINE}", ("Escríbela ENTERA en INGLÉS (British English), con el mismo tono de reality y chisme pero en inglés "
+                                        "(«girl, you won't believe what happened…»); la versión española se hace después." if en else
+                                        "Escríbela en ESPAÑOL (la versión en inglés se hace después).")).replace("{SFX}", "_en" if en else "_es")
     j = _generate(t, task)
+    j["_lang"] = lang
     page = _story_page(t, j, scope)
 
-    title = j.get("title_es") or f"La historia de {t['name']}"
+    title = j.get("title_es") or j.get("title_en") or f"La historia de {t['name']}"
     p = _write(t, "historia", title, page)
     chs = j.get("chapters") or []
-    t["story"] = {"chapters": chs, "i": 0, "title": title, "file": str(p), "style": style, "intro_es": j.get("intro_es", ""), "intro_en": j.get("intro_en", "")}
+    t["story"] = {"chapters": chs, "i": 0, "title": title, "file": str(p), "style": style, "lang": lang,
+                  "intro_es": j.get("intro_es", ""), "intro_en": j.get("intro_en", "")}
     st = _state()
     st["topics"][t["name"]] = t
     _save(st)
     import threading
-    threading.Thread(target=_translate_story, args=(t["name"], j, scope, p), daemon=True, name="zar-story-en").start()
-    head = (f"Historia de {len(chs)} capítulos lista y abierta en Edge ({p.name}); la versión en inglés se añade en unos minutos. ")
+    threading.Thread(target=_translate_story, args=(t["name"], j, scope, p, "en" if en else "es"), daemon=True, name="zar-story-tr").start()
+    head = (f"Historia de {len(chs)} capítulos lista y abierta en Edge ({p.name}); la versión en "
+            f"{'español' if en else 'inglés'} se añade en unos minutos. ")
     if not narrate or not chs:
         return head + str(j.get("spoken", ""))
     return head + _narrate(t, 0, lang, intro=True)
 
 
-def _translate_story(topic: str, j: dict, scope: str, path: Path):
-    """English version of the story (no materials needed: it translates the Spanish one), then the page is updated."""
+def _translate_story(topic: str, j: dict, scope: str, path: Path, src_lang: str = "es"):
+    """The story in the other language (no materials needed: it translates), then the page is updated."""
+    a_, b_ = ("_en", "_es") if src_lang == "en" else ("_es", "_en")
     try:
         from google.genai import types
         client = documents._gemini()
-        src = json.dumps({"title_es": j.get("title_es"), "intro_es": j.get("intro_es"), "epilogue_es": j.get("epilogue_es"),
-                          "chapters": [{"title_es": c.get("title_es"), "story_es": c.get("story_es"), "keys_es": c.get("keys_es")}
+        src = json.dumps({"title" + a_: j.get("title" + a_), "intro" + a_: j.get("intro" + a_), "epilogue" + a_: j.get("epilogue" + a_),
+                          "chapters": [{"title" + a_: c.get("title" + a_), "story" + a_: c.get("story" + a_), "keys" + a_: c.get("keys" + a_)}
                                        for c in j.get("chapters") or []]}, ensure_ascii=False)
-        prompt = ("Translate this study story into natural, lively British English, keeping the same gossip/reality-show tone, "
-                  "every fact, date, section and case name exactly, and the paragraph breaks. Return ONLY JSON with the same structure "
-                  "but keys ending in _en (title_en, intro_en, epilogue_en, chapters[].title_en/story_en/keys_en).\n\n" + src)
+        target = "natural, lively British English" if b_ == "_en" else "español de España natural y con chispa"
+        prompt = (f"Translate this study story into {target}, keeping the same gossip/reality-show tone, every fact, date, section and "
+                  f"case name exactly (legal terms stay in English), and the paragraph breaks. Return ONLY JSON with the same structure but "
+                  f"keys ending in {b_} (title{b_}, intro{b_}, epilogue{b_}, chapters[].title{b_}/story{b_}/keys{b_}).\n\n" + src)
         cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3, max_output_tokens=60000)
         r = None
         for model in STUDY_MODELS:
@@ -428,12 +440,15 @@ def _translate_story(topic: str, j: dict, scope: str, path: Path):
                 _log(f"traducción {model}: {e}")
         if r is None:
             return
-        en = documents._parse_json(r.text or "{}")
-        for k in ("title_en", "intro_en", "epilogue_en"):
-            j[k] = en.get(k, "")
-        for c, ce in zip(j.get("chapters") or [], en.get("chapters") or []):
-            for k in ("title_en", "story_en", "keys_en"):
-                c[k] = ce.get(k, "")
+        try:
+            tr = documents._parse_json(r.text or "{}")
+        except Exception:
+            tr = _repair_json(r.text or "{}")
+        for k in ("title", "intro", "epilogue"):
+            j[k + b_] = tr.get(k + b_, "")
+        for c, ce in zip(j.get("chapters") or [], tr.get("chapters") or []):
+            for k in ("title", "story", "keys"):
+                c[k + b_] = ce.get(k + b_, "")
         st = _state()
         t = _topic(st, topic)
         if t is not None:
@@ -441,7 +456,7 @@ def _translate_story(topic: str, j: dict, scope: str, path: Path):
             if t.get("story"):
                 t["story"]["chapters"] = j.get("chapters") or []
             _save(st)
-        _log("historia: versión en inglés añadida")
+        _log(f"historia: versión {'inglesa' if b_ == '_en' else 'española'} añadida")
     except Exception as e:
         _log(f"traducción falló: {e}")
 
@@ -475,7 +490,35 @@ def _log(msg: str):
         pass
 
 
-def _narrate(t: dict, i: int, lang: str = "es", intro: bool = False) -> str:
+def _ensure_lang(c: dict, sfx: str):
+    """A chapter not yet translated into the wanted language is translated right now (one quick call)."""
+    if c.get("story" + sfx):
+        return
+    other = "_es" if sfx == "_en" else "_en"
+    if not c.get("story" + other):
+        return
+    try:
+        from google.genai import types
+        target = "natural, lively British English" if sfx == "_en" else "español de España natural y con chispa"
+        prompt = (f"Translate into {target}, same gossip/reality-show tone, all facts and legal names exact. Return ONLY JSON "
+                  f'{{"title{sfx}":"...","story{sfx}":"...","keys{sfx}":["..."]}}\n\n'
+                  + json.dumps({"title": c.get("title" + other), "story": c.get("story" + other), "keys": c.get("keys" + other)}, ensure_ascii=False))
+        cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3)
+        for model in STUDY_MODELS:
+            try:
+                r = documents._gemini().models.generate_content(model=model, contents=[prompt], config=cfg)
+                tr = _repair_json(r.text or "{}")
+                for k in ("title", "story", "keys"):
+                    if tr.get(k + sfx):
+                        c[k + sfx] = tr[k + sfx]
+                return
+            except Exception as e:
+                _log(f"traducción de capítulo {model}: {e}")
+    except Exception as e:
+        _log(f"traducción de capítulo: {e}")
+
+
+def _narrate(t: dict, i: int, lang: str = "", intro: bool = False) -> str:
     """Hands ONE chapter to ZAR to tell aloud (the live voice model narrates it)."""
     sto = t.get("story") or {}
     chs = sto.get("chapters") or []
@@ -486,8 +529,9 @@ def _narrate(t: dict, i: int, lang: str = "es", intro: bool = False) -> str:
     i = max(0, i)
     sto["i"] = i
     c = chs[i]
-    en = lang.lower().startswith("en")
-    text = c.get("story_en" if en else "story_es") or c.get("story_es") or ""
+    en = str(lang or sto.get("lang") or "es").lower().startswith(("en", "ing"))
+    _ensure_lang(c, "_en" if en else "_es")
+    text = c.get("story_en" if en else "story_es") or c.get("story_es") or c.get("story_en") or ""
     keys = c.get("keys_en" if en else "keys_es") or []
     pre = (sto.get("intro_en" if en else "intro_es") or "") if intro and i == 0 else ""
     sty = sto.get("style") or ""
@@ -915,6 +959,9 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
                 return "No hay ninguna historia empezada. Ofrece contarle el cuaderno como una historia."
             i = min(int(sto.get("i", 0)), len(chs) - 1)
             c = chs[i]
+            en_ = str(a.get("lang") or sto.get("lang") or "es").lower().startswith(("en", "ing"))
+            ref_key = "story_en" if en_ else "story_es"
+            _ensure_lang(c, "_en" if en_ else "_es")
             heard = (LAST_HEARD or "").strip()
             tail = heard[-400:]
             sty = sto.get("style") or ""
@@ -922,17 +969,17 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             if act == "story_back":
                 return (f"REPITE en voz alta, {how}, lo último que contaste (lo que el usuario oyó justo antes de cortarte): «{tail or 'el principio del capítulo'}». "
                         f"Después SIGUE contando el capítulo {i + 1} desde ese punto, sin volver a empezar. Texto del capítulo como referencia:\n\n"
-                        f"{c.get('story_es', '')}")
+                        f"{c.get(ref_key, '') or c.get('story_es', '') or c.get('story_en', '')}")
             return (f"SIGUE contando el capítulo {i + 1} {how}, EXACTAMENTE desde donde el usuario lo dejó de oír"
                     + (f" (lo último que oyó fue: «…{tail}»)" if tail else "")
                     + ". Arranca con una muletilla corta de chisme («bueno, pues como te decía…») y no repitas lo ya contado. "
                       "Al acabar el capítulo, claves en una frase y pregunta si sigues (study action=story_next).\n\nTexto del capítulo:\n\n"
-                    + c.get("story_es", ""))
+                    + (c.get(ref_key, "") or c.get("story_es", "") or c.get("story_en", "")))
         if act in ("story_next", "story_repeat", "story_chapter"):
             sto = t.get("story") or {}
             i = int(sto.get("i", 0))
             i = (int(a["chapter"]) - 1) if a.get("chapter") else (i + 1 if act == "story_next" else i)
-            r = _narrate(t, i, a.get("lang") or "es")
+            r = _narrate(t, i, a.get("lang") or "")
             st["topics"][t["name"]] = t
             _save(st)
             return r
