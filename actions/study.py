@@ -18,6 +18,7 @@ import html
 import json
 import os
 import re
+import shutil
 import subprocess
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -109,8 +110,49 @@ def _words(text: str) -> set[str]:
     out = set()
     for w in re.split(r"[^a-z0-9]+", n):
         if len(w) >= 4 and w not in _STOP:
-            out.add(w[:7])                       # «scotland»/«scottish» stay different, «contracts»/«contract» match
+            out.add(w[:5])                       # «scott's»/«scottish», «contracts»/«contract» match
     return out
+
+
+def import_downloads() -> list[str]:
+    """Notebooks you download (cuaderno / notebook / apuntes in the name or title) are moved into Cuadernos\\<subject>."""
+    done = []
+    dls = [Path.home() / "Downloads", Path.home() / "Descargas"]
+    od = os.environ.get("OneDrive")
+    if od:
+        dls.append(Path(od) / "Downloads")
+    dest_root = notebook_dirs()[0] if notebook_dirs() else None
+    if dest_root is None:
+        return done
+    cutoff = datetime.now().timestamp() - 21 * 86400
+    for d in dls:
+        if not d.is_dir():
+            continue
+        for f in d.iterdir():
+            try:
+                if not f.is_file() or f.suffix.lower() not in (".html", ".htm", ".pdf") or f.stat().st_mtime < cutoff:
+                    continue
+                title = ""
+                if f.suffix.lower() in (".html", ".htm"):
+                    m = re.search(r"(?is)<title>(.*?)</title>", f.read_text(encoding="utf-8", errors="ignore")[:200_000])
+                    title = html.unescape(m.group(1)).strip() if m else ""
+                label = title or f.stem
+                if not re.search(r"cuaderno|notebook|apuntes|study notes", documents._norm(label + " " + f.stem)):
+                    continue
+                subj = re.sub(r"(?i)\b(study\s+)?notebook\b|\bcuaderno( de estudio)?( de)?\b|\bapuntes( de)?\b|\bnotes\b|[_—–-]+", " ", label)
+                subj = re.sub(r"\s+", " ", subj).strip(" ·:|") or "General"
+                folder = dest_root / documents.safe_name(subj, "General")
+                target = folder / f.name
+                if target.exists() and target.stat().st_size == f.stat().st_size:
+                    continue
+                folder.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, target)
+                done.append(f"{f.name} → {folder.name}")
+            except Exception as e:
+                _log(f"importar {f.name}: {e}")
+    if done:
+        _log("cuadernos importados de Descargas: " + "; ".join(done))
+    return done
 
 
 def notebooks() -> list[tuple[str, Path]]:
@@ -135,18 +177,37 @@ def matching_notebooks(t: dict) -> list[Path]:
         if hit:
             scored.append((hit, p.stat().st_mtime, p))
     scored.sort(key=lambda x: (-x[0], -x[1]))
+    if not scored and re.search(r"cuaderno|notebook|apuntes", documents._norm(t.get("name", "") + " " + t.get("subject", ""))):
+        nbs = sorted(notebooks(), key=lambda x: -x[1].stat().st_mtime)
+        if nbs:                                   # «el cuaderno» with no clear subject → the latest notebook's folder
+            folder = nbs[0][1].parent
+            return [p for _, p in nbs if p.parent == folder]
     return [p for _, _, p in scored]
 
 
 def _html_text(p: Path) -> str:
-    """Text of a saved web page / interactive notebook: no styles, tags out, the text inside scripts kept (data lives there)."""
+    """Text of a saved web page / interactive notebook. Interactive notebooks keep their content inside the page's
+    JavaScript, so besides the visible text it keeps every string written in the scripts (and drops the code)."""
     raw = p.read_text(encoding="utf-8", errors="ignore")
-    raw = re.sub(r"(?is)<style.*?</style>|<svg.*?</svg>|<!--.*?-->", " ", raw)
-    raw = re.sub(r"(?is)data:[a-z/+.-]+;base64,[a-z0-9+/=]+", " ", raw)
-    raw = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h\d|tr|section)>", "\n", raw)
-    txt = html.unescape(re.sub(r"(?s)<[^>]+>", " ", raw))
+    body = re.sub(r"(?is)<style.*?</style>|<svg.*?</svg>|<!--.*?-->", " ", raw)
+    body = re.sub(r"(?is)data:[a-z/+.-]+;base64,[a-z0-9+/=]+", " ", body)
+    strings = []
+    for js in re.findall(r"(?is)<script[^>]*>(.*?)</script>", body):
+        for m in re.finditer(r'"((?:[^"\\]|\\.){12,})"', js):
+            sx = m.group(1)
+            if re.search(r"[{};=<>]|function|\bvar\b|querySelector|innerHTML", sx) and len(re.findall(r"[A-Za-zÁÉÍÓÚáéíóúñ]{3,}", sx)) < 4:
+                continue
+            try:
+                sx = json.loads('"' + sx + '"')
+            except Exception:
+                pass
+            strings.append(sx)
+    vis = re.sub(r"(?is)<script.*?</script>", " ", body)
+    vis = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h\d|tr|section)>", "\n", vis)
+    txt = html.unescape(re.sub(r"(?s)<[^>]+>", " ", vis))
     txt = re.sub(r"[ \t]+", " ", txt)
-    return re.sub(r"\n\s*\n+", "\n\n", txt).strip()
+    txt = re.sub(r"\n\s*\n+", "\n\n", txt).strip()
+    return (txt + ("\n\n" + "\n".join(strings) if strings else "")).strip()
 
 
 def _sources(t: dict) -> list[Path]:
@@ -168,7 +229,7 @@ def _generate(t: dict, task: str) -> dict:
     for p in _sources(t):
         try:
             if p.suffix.lower() in (".html", ".htm", ".mhtml", ".mht"):
-                parts.append(f"[Cuaderno/apuntes: {p.name}]\n" + _html_text(p)[:400_000])
+                parts.append(f"[Cuaderno/apuntes: {p.name}]\n" + _html_text(p)[:1_200_000])
                 continue
             part = documents._file_part(p, client)
             parts.append(part if not isinstance(part, str) else part[:400_000])
@@ -807,6 +868,10 @@ _WHAT = {"plan": "el plan de estudio", "summary": "el resumen", "quiz": "el test
 def study_tool(parameters: dict, player=None, speak=None) -> str:
     a = parameters or {}
     act = (a.get("action") or "").lower()
+    try:
+        newly = import_downloads()
+    except Exception:
+        newly = []
     if act in _HEAVY and speak is not None:
         # long jobs run in the background: the voice chat never waits (or loses the result if the connection renews)
         import threading
@@ -847,7 +912,8 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             st["current"] = t["name"]
             _save(st)
             nb = matching_notebooks(t)
-            return (f"Tema actual: {_describe(t)}. Materiales: {len(t.get('materials', []))}. "
+            return ((f"(He traído de Descargas: {', '.join(newly)}.) " if newly else "")
+                    + f"Tema actual: {_describe(t)}. Materiales: {len(t.get('materials', []))}. "
                     + (f"Cuadernos de este tema que usaré: {', '.join(p.name for p in nb[:5])}. " if nb else
                        "No hay cuadernos de este tema en la carpeta Cuadernos. ")
                     + "Si tienes más apuntes en PDF/Word/fotos, dime cómo se llama el archivo y los uso para todo.")
