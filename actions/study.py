@@ -221,7 +221,7 @@ def _html_text(p: Path) -> str:
     txt = re.sub(r"\n\s*\n+", "\n\n", txt).strip()
     es_mark = re.compile(r"[¿¡ñáéíóú]|\b(el|la|los|las|del|que|una|por|para|con|según|también|está|son|sus)\b", re.I)
     es = [x for x in strings if len(es_mark.findall(x)) >= 2]
-    if strings and 0.25 < len(es) / len(strings) < 0.75:
+    if strings and len(es) >= 100 and 0.08 < len(es) / len(strings) < 0.8:
         # bilingual notebook (English original + Spanish translation): the translation adds nothing for Gemini → dropped
         strings = [x for x in strings if len(es_mark.findall(x)) < 2]
         txt = "\n".join(line for line in txt.split("\n") if len(es_mark.findall(line)) < 2)
@@ -246,23 +246,113 @@ def _sources(t: dict) -> list[Path]:
 _TXT_CACHE: dict = {}
 
 
-def _generate(t: dict, task: str, think: str = "low") -> dict:
-    """Asks Gemini with the student's own materials attached (PDFs and images directly, the rest as text)."""
+# Google's free tier allows ~250 000 input tokens per minute per model. A whole notebook is ~60–100k tokens, so ZAR
+# sends only the part a request needs and keeps a rolling count: it waits a little instead of being blocked.
+TOKENS_PER_MIN = 200_000
+_TOK_LOG: list = []
+_TOK_LOCK = __import__("threading").Lock()
+
+
+_LOW = __import__("threading").local()
+
+
+def _reserve_tokens(n: int):
+    import time as _t
+    n = min(n, TOKENS_PER_MIN)
+    low = getattr(_LOW, "on", False)               # background work (question bank) only uses spare quota
+    while True:
+        with _TOK_LOCK:
+            now = _t.time()
+            _TOK_LOG[:] = [(ts, k) for ts, k in _TOK_LOG if now - ts < 60]
+            used = sum(k for _, k in _TOK_LOG)
+            if used + n <= TOKENS_PER_MIN * (0.45 if low else 1.0):
+                _TOK_LOG.append((now, n))
+                return
+            wait = 60 - (now - _TOK_LOG[0][0]) + 0.5 if _TOK_LOG else 1
+        if not low:
+            _log(f"cuota: espero {wait:.0f} s para no pasarme del límite gratuito de Google")
+        _t.sleep(min(max(wait, 1), 60))
+
+
+def _chunks(text: str, size: int = 12_000) -> list:
+    out, cur = [], ""
+    pieces = []
+    for para in re.split(r"\n\s*\n", text):
+        pieces += para.split("\n") if len(para) > size else [para]      # a huge block (script data) → line by line
+    for para in pieces:
+        if len(cur) + len(para) > size and cur:
+            out.append(cur)
+            cur = ""
+        cur += para + "\n\n"
+    if cur.strip():
+        out.append(cur)
+    return out
+
+
+def _select_text(blobs: list, part=None, keywords: str = "", budget: int = 70_000) -> list:
+    """part=(k, n): the k-th of n slices of the material (in order); keywords: the passages that talk about them."""
+    allc = []
+    for name, txt in blobs:
+        for c in _chunks(txt):
+            allc.append((name, c))
+    if not allc:
+        return []
+    if part:
+        k, n = part
+        per = max(1, -(-len(allc) // n))
+        pick = allc[k * per:(k + 1) * per]
+    elif keywords:
+        kw = _words(keywords)
+        scored = [(len(kw & _words(c)), i) for i, (_, c) in enumerate(allc)]
+        keep, total = set(), 0
+        for sc, i in sorted(scored, reverse=True):
+            if sc <= 0 and keep:
+                break
+            if total + len(allc[i][1]) > budget:
+                continue
+            keep.add(i)
+            total += len(allc[i][1])
+        pick = [allc[i] for i in sorted(keep)]
+    else:
+        pick = allc
+    out, cur_name, buf = [], None, ""
+    for name, c in pick:
+        if name != cur_name and buf:
+            out.append(f"[Cuaderno/apuntes: {cur_name}]\n" + buf)
+            buf = ""
+        cur_name = name
+        buf += c
+    if buf:
+        out.append(f"[Cuaderno/apuntes: {cur_name}]\n" + buf)
+    return out
+
+
+def _generate(t: dict, task: str, think: str = "low", part=None, keywords: str = "") -> dict:
+    """Asks Gemini with the student's own materials attached (PDFs and images directly, the rest as text).
+    part / keywords: send only a slice / the relevant passages of text notebooks (fewer tokens = faster, no quota block)."""
     from google.genai import types
     client = documents._gemini()
-    parts = []
+    parts, blobs, est = [], [], 0
     for p in _sources(t):
         try:
-            if p.suffix.lower() in (".html", ".htm", ".mhtml", ".mht"):
+            if p.suffix.lower() in (".html", ".htm", ".mhtml", ".mht", ".txt", ".md"):
                 key = (str(p), p.stat().st_mtime)
                 if key not in _TXT_CACHE:
-                    _TXT_CACHE[key] = _html_text(p)[:1_200_000]
-                parts.append(f"[Cuaderno/apuntes: {p.name}]\n" + _TXT_CACHE[key])
+                    _TXT_CACHE[key] = (_html_text(p) if p.suffix.lower().startswith((".htm", ".mht")) else
+                                       p.read_text(encoding="utf-8", errors="ignore"))[:1_200_000]
+                blobs.append((p.name, _TXT_CACHE[key]))
                 continue
-            part = documents._file_part(p, client)
-            parts.append(part if not isinstance(part, str) else part[:400_000])
+            part_ = documents._file_part(p, client)
+            if isinstance(part_, str):
+                blobs.append((p.name, part_[:400_000]))
+            else:
+                parts.append(part_)
+                est += max(2000, p.stat().st_size // 40)
         except Exception as e:
             print(f"[ZAR] Estudio: no pude leer {p.name}: {e}")
+    texts = _select_text(blobs, part, keywords) if (part or keywords) else _select_text(blobs)
+    est += sum(len(x) for x in texts) // 4 + len(task) // 4 + 1500
+    parts = texts + parts
     has_mat = bool(parts)
     lang = _lang_name(t)
     head = (f"Eres un/a profesor/a experto/a y examinador/a oficial de «{t.get('subject') or t['name']}» "
@@ -276,6 +366,7 @@ def _generate(t: dict, task: str, think: str = "low") -> dict:
                "sin salirte del tema. ")
             + f"Escribe en {lang}. Nada de contenido superficial ni de relleno: calidad de profesor de verdad.\n\n")
     contents = parts + [head + task]
+    _reserve_tokens(est)
     base = dict(response_mime_type="application/json", temperature=0.4, max_output_tokens=60000,
                 http_options=types.HttpOptions(timeout=420_000))
     try:
@@ -304,9 +395,11 @@ def _generate(t: dict, task: str, think: str = "low") -> dict:
                 queue_.insert(0, model)
                 continue
             busy_n = tried_busy_count.get(model, 0)
-            if any(k in str(e) for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded")) and busy_n < 2:
-                tried_busy_count[model] = busy_n + 1   # Google is busy for a moment: wait and try the same model again
-                wait = (8, 20)[busy_n]
+            m_retry = re.search(r"retry in ([\d.]+)s|'retryDelay': '(\d+)s'", str(e))
+            if any(k in str(e) for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded")) and busy_n < 3:
+                tried_busy_count[model] = busy_n + 1   # Google is busy / quota for this minute: wait and try the same model again
+                wait = (float(m_retry.group(1) or m_retry.group(2)) + 2) if m_retry else (8, 20, 30)[busy_n]
+                wait = min(wait, 65)
                 _log(f"{model} saturado, reintento en {wait} s")
                 _t.sleep(wait)
                 queue_.insert(0, model)
@@ -560,7 +653,8 @@ def _story_chapters(t: dict, outline: dict, a: int, b: int, style: str, en: bool
             + ("Escríbelos en INGLÉS (British English), con el tono de reality y chisme en inglés («girl, you won't believe what happened…»). "
                if en else "Escríbelos en ESPAÑOL. ")
             + 'Devuelve SOLO JSON: {"chapters":[{"n":1,"story":"párrafos separados por \\n\\n","keys":["3-6 claves para el examen"]}]}')
-    out = _generate(t, task).get("chapters") or []
+    kw = " ".join(f"{c.get('title' + sfx, '')} {c.get('covers', '')}" for c in chs[a:b])
+    out = _generate(t, task, keywords=kw).get("chapters") or []
     res = []
     for k in range(a, b):
         c = next((x for x in out if int(x.get("n") or 0) == k + 1), None) or (out[k - a] if k - a < len(out) else None)
@@ -620,7 +714,8 @@ def _reuse_story(t: dict, sto: dict, scope: str, style: str, narrate: bool, lang
             + (f" y la estoy pasando al {'inglés' if en else 'español'}" if need_lang else "") + ". ")
     if last > 0:
         head += (f"La última vez ibais por el capítulo {last + 1}: pregúntale si sigue desde ahí (study action=story_chapter "
-                 f"chapter={last + 1}) o empieza desde el principio. ")
+                 f"chapter={last + 1}) o empieza de cero (study action=story_restart). Si lo que quiere es una historia NUEVA, "
+                 "distinta, llama a study action=story con regenerate=true. ")
         if narrate:
             return head
     if not narrate:
@@ -904,34 +999,39 @@ def _questions(t: dict, n: int, types_: str, difficulty: str, purpose: str) -> l
     if n >= 12:
         from concurrent.futures import ThreadPoolExecutor
         h1 = n // 2
+        low = getattr(_LOW, "on", False)
+
+        def _q1(*args):
+            _LOW.on = low                            # keep the caller's priority in the worker thread
+            return _questions_one(*args)
         with ThreadPoolExecutor(2) as ex:
-            f1 = ex.submit(_questions_one, t, h1, types_, difficulty, purpose, "de la PRIMERA MITAD de los apartados del material (en orden)")
-            f2 = ex.submit(_questions_one, t, n - h1, types_, difficulty, purpose, "de la SEGUNDA MITAD de los apartados del material (en orden)")
+            f1 = ex.submit(_q1, t, h1, types_, difficulty, purpose, "de ESTA PARTE del material (la primera mitad del temario)", (0, 2))
+            f2 = ex.submit(_q1, t, n - h1, types_, difficulty, purpose, "de ESTA PARTE del material (la segunda mitad del temario)", (1, 2))
             (q1, title), (q2, _) = f1.result(), f2.result()
         return (q1 + q2)[:n], title
     return _questions_one(t, n, types_, difficulty, purpose, "")
 
 
-def _questions_one(t: dict, n: int, types_: str, difficulty: str, purpose: str, part: str) -> list:
+def _questions_one(t: dict, n: int, types_: str, difficulty: str, purpose: str, part: str, slice_=None) -> list:
     task = (f"Crea {n} preguntas {part} para {purpose}. Tipos: {types_}.\n"
             + QUESTION_RULES.format(level=t.get("level") or "su curso", difficulty=difficulty) +
             """\nDevuelve SOLO JSON:
 {"title":"...","questions":[{"type":"mcq|tf|short|long|problem","topic":"apartado","bloom":"recordar|comprender|aplicar|analizar|evaluar",
  "difficulty":1,"question":"...","options":["A","B","C","D"],"answer":"texto exacto de la opción correcta o respuesta modelo",
  "explanation":"...","points":1,"rubric":["criterio (puntos)"]}]}""")
-    j = _generate(t, task)
+    j = _generate(t, task, part=slice_)
     qs = [q for q in (j.get("questions") or []) if q.get("question")]
     for _ in range(2):                                   # the model sometimes returns fewer than asked
         if len(qs) >= n:
             break
         more = _generate(t, task.replace(f"Crea {n} preguntas {part}", f"Crea {n - len(qs)} preguntas {part} NUEVAS (distintas de estas: "
-                                          + " | ".join(q["question"][:80] for q in qs) + ")"))
+                                          + " | ".join(q["question"][:80] for q in qs) + ")"), part=slice_)
         qs += [q for q in (more.get("questions") or []) if q.get("question")]
     return qs[:n], j.get("title")
 
 
 # ───────────────────────── question bank (exams in seconds) ─────────────────────────
-BANK_TARGET = 40
+BANK_TARGET = 30
 _REFILLING: set = set()
 _EXAM_TYPES = ("como un examen real del nivel: mayoría de test (mcq) y verdadero/falso (tf), algunas de respuesta corta (short) y "
                "2-3 de desarrollo o casos prácticos (long/problem) con más puntos")
@@ -976,7 +1076,10 @@ def bank_refill(topic: str, lang: str):
     if key in _REFILLING:
         return
     _REFILLING.add(key)
+    _LOW.on = True                                  # low priority: what you ask for always goes first
     try:
+        import time as _t
+        _t.sleep(float(__import__("os").environ.get("ZAR_BANK_DELAY", "20")))
         st = _state()
         t = _topic(st, topic)
         if t is None:
@@ -1004,6 +1107,7 @@ def bank_refill(topic: str, lang: str):
     except Exception as e:
         _log(f"banco de preguntas: {e}")
     finally:
+        _LOW.on = False
         _REFILLING.discard(key)
 
 
@@ -1280,6 +1384,9 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
                 _JOBS.pop(act, None)
             _log(f"{act} terminado en {int(_t.time() - t0)} s: {r[:160]}")
             ok = not r.startswith(("No he podido", "Primero dime", "No hay"))
+            if not ok and ("429" in r or "RESOURCE_EXHAUSTED" in r):
+                r = ("Google ha llegado al límite gratuito de este minuto (cuota de la clave). Dile que lo vuelva a pedir en 1–2 minutos "
+                     "y que, si pasa mucho, se puede activar la facturación de la clave de Gemini para quitar el límite.")
             speak((f"[SISTEMA — {_WHAT[act]} que pidió el usuario ya está listo] " if ok else
                    f"[SISTEMA — falló {_WHAT[act]}: díselo al usuario en una frase y ofrece reintentar] ") + r)
         threading.Thread(target=job, daemon=True, name=f"zar-{act}").start()
@@ -1427,6 +1534,14 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             threading.Thread(target=work, daemon=True, name="zar-story").start()
             return ("Estoy preparando la historia completa en segundo plano (tarda unos 2–5 minutos porque es larga y en dos idiomas). "
                     "Díselo al usuario en una frase y que mientras tanto puede seguir hablándote; en cuanto esté lista empezarás a contarla.")
+        if act == "story_restart":
+            sto = t.get("story") or {}
+            if not sto.get("chapters"):
+                return "No hay ninguna historia empezada. Ofrece contarle el cuaderno como una historia."
+            r = _narrate(t, 0, a.get("lang") or "", intro=True, lead="EMPEZAMOS DE CERO: cuenta la historia desde el principio del capítulo 1.")
+            st["topics"][t["name"]] = t
+            _save(st)
+            return r
         if act in ("story_resume", "story_back", "story_rewind"):
             sto = t.get("story") or {}
             chs = sto.get("chapters") or []
@@ -1524,6 +1639,8 @@ STUDY_DECLARATION = {
         "summary (professional summary); story (tells the material — or a part of it given in scope, e.g. 'from the start up to Institutional Writers II' — "
         "COMPLETE as an engaging story, in Spanish AND English, opened in Edge, and returns chapter 1 for YOU to narrate aloud; "
         "story_rewind (amount: little | chapter_start | previous_chapter | a number of paragraphs) = go back in the story; "
+        "story_restart = «empieza de cero / desde el principio»: the SAME story from chapter 1; «hazme una historia nueva / otra / "
+        "vuelve a generarla» = story with regenerate=true; "
         "story_next / story_repeat / story_chapter(chapter) give the next / same / a given chapter to narrate; story_resume = continue "
         "exactly where the listener stopped hearing (after a pause or a question); story_back = repeat the last bit they heard); quiz (interactive test in Edge); exam (printable mock exam with answer key); "
         "flashcards (cards + Anki); oral_quiz (question bank for YOU to ask aloud one by one and correct); "
@@ -1537,7 +1654,7 @@ STUDY_DECLARATION = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | story_resume | story_back | story_rewind | saved | open_saved | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
+            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | story_resume | story_back | story_rewind | story_restart | saved | open_saved | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
             "url": {"type": "STRING", "description": "Link of the study chat (set_chat)"},
             "score": {"type": "STRING", "description": "report: result, e.g. '6/10'"},
             "weak": {"type": "STRING", "description": "report: parts of the topic they got wrong"},
