@@ -1625,6 +1625,8 @@ class JarvisLive:
         self._vlog_t       = 0.0
         self._drop_old     = False
         self._talk_ready   = False
+        self._spk_floor    = 20.0
+        self._cur_thr      = 800.0
         self._turn_rx = 0             # bytes of voice received / played in the current answer
         self._turn_play = 0
         self._turn_text = ""          # what ZAR is saying in the current answer (transcript so far)
@@ -2542,10 +2544,12 @@ class JarvisLive:
             else:
                 threshold = max(BARGE_IN_MIN_RMS * (1.6 if warm else 0.8),
                                 self._echo_gain * out_now * BARGE_IN_VOICE_RATIO + self._bg_rms * 2.0)
-            if self._echo_gain * out_now < 60 and self._bg_rms < 60:
+            if self._echo_gain * out_now < 60 and self._spk_floor < 40:
                 # Windows / the sound card already removes ZAR's own voice from the mic (the mic reads ~0 while it talks):
                 # then any real voice is you, even if you speak softly → threshold from YOUR normal voice level
-                threshold = max(80.0, self._bg_rms * 4.0, min(self._speech_rms * 0.3, 600.0))
+                threshold = max(70.0, self._spk_floor * 6.0, self._echo_gain * out_now * 2.5,
+                                min(self._speech_rms * 0.35, 600.0))
+            self._cur_thr = threshold
             self._vmax = max(getattr(self, "_vmax", 0.0), rms)
 
             if rms > threshold:
@@ -2566,6 +2570,7 @@ class JarvisLive:
                 self._prebuffer.clear()
                 # Aprende cuánto se oye a sí mismo por los altavoces
                 self._echo_rms = 0.9 * self._echo_rms + 0.1 * rms
+                self._spk_floor = 0.98 * self._spk_floor + 0.02 * rms     # mic level while ZAR talks and you don't
                 if out_now > 400:
                     g = min(rms / out_now, 3.0)
                     self._echo_gain = g if self._echo_gain <= 0 else 0.95 * self._echo_gain + 0.05 * g
@@ -2573,7 +2578,7 @@ class JarvisLive:
                     self._bg_rms = 0.95 * self._bg_rms + 0.05 * rms
                 if now - self._vlog_t > 4:              # diagnostics while ZAR talks (memory/voice_log.txt)
                     self._vlog_t = now
-                    self._vlog(f"hablando: micro máx {self._vmax:.0f} · fondo {self._bg_rms:.0f} · eco estimado {self._echo_gain * out_now:.0f} · "
+                    self._vlog(f"hablando: micro máx {self._vmax:.0f} · suelo {self._spk_floor:.0f} · eco estimado {self._echo_gain * out_now:.0f} · "
                                f"umbral {threshold:.0f} · tu voz normal {self._speech_rms:.0f} · detector {'sí' if self._talk_ready else 'no'}")
                     self._vmax = 0.0
 
@@ -2662,7 +2667,7 @@ class JarvisLive:
             outs = [l for (tt, l) in list(self._out_levels) if time.monotonic() - tt < 0.5]
             out_now = max(outs) if outs else 0.0
             echo = self._echo_gain * out_now if self._echo_gain > 0 else self._echo_rms
-            voiced = sum(1 for l in loud if l > max(BARGE_IN_MIN_RMS * 0.6, echo * 1.3))
+            voiced = sum(1 for l in loud if l > max(self._cur_thr * 0.7, echo * 1.3, 50.0))
             cmd = [w for w in novel if w in ("pausa", "pausala", "espera", "stop", "calla", "callate", "repite", "repiteme",
                                              "oye", "perdona", "pregunta", "sigue", "alto")]
             if name or (cmd and voiced >= 2) or (len(novel) >= 2 and voiced >= 3):
