@@ -26,6 +26,7 @@ from pathlib import Path
 from actions import documents
 
 LAST_HEARD = ""          # set by ZAR when you cut in: the last words you actually heard
+LAST_FRAC = 0.0          # …and which share of that narration had been played
 CHISME = ("como un CAPÍTULO DE REALITY SHOW tipo «La isla de las tentaciones», contado como un CHISME jugoso entre amigos: los "
           "personajes (reinos, parlamentos, tribunales, jueces, autores, las partes de cada caso) son los concursantes; hay parejas, "
           "alianzas, celos, traiciones, «hogueras de confrontación» (los juicios y las apelaciones), giros de guion y momentos "
@@ -218,6 +219,12 @@ def _html_text(p: Path) -> str:
     txt = html.unescape(re.sub(r"(?s)<[^>]+>", " ", vis))
     txt = re.sub(r"[ \t]+", " ", txt)
     txt = re.sub(r"\n\s*\n+", "\n\n", txt).strip()
+    es_mark = re.compile(r"[¿¡ñáéíóú]|\b(el|la|los|las|del|que|una|por|para|con|según|también|está|son|sus)\b", re.I)
+    es = [x for x in strings if len(es_mark.findall(x)) >= 2]
+    if strings and 0.25 < len(es) / len(strings) < 0.75:
+        # bilingual notebook (English original + Spanish translation): the translation adds nothing for Gemini → dropped
+        strings = [x for x in strings if len(es_mark.findall(x)) < 2]
+        txt = "\n".join(line for line in txt.split("\n") if len(es_mark.findall(line)) < 2)
     return (txt + ("\n\n" + "\n".join(strings) if strings else "")).strip()
 
 
@@ -228,11 +235,18 @@ def _sources(t: dict) -> list[Path]:
         if k not in seen and m.exists():
             seen.add(k)
             out.append(m)
+    # a folder with the full interactive notebook (.html) doesn't need PDF copies of it: half the reading, twice as fast
+    html_dirs = {m.parent for m in out if m.suffix.lower() in (".html", ".htm")}
+    out = [m for m in out if not (m.suffix.lower() == ".pdf" and m.parent in html_dirs
+                                  and re.search(r"cuaderno|notebook", documents._norm(m.stem)))]
     return out[:12]
 
 
 # ───────────────────────── Gemini ─────────────────────────
-def _generate(t: dict, task: str) -> dict:
+_TXT_CACHE: dict = {}
+
+
+def _generate(t: dict, task: str, think: str = "low") -> dict:
     """Asks Gemini with the student's own materials attached (PDFs and images directly, the rest as text)."""
     from google.genai import types
     client = documents._gemini()
@@ -240,7 +254,10 @@ def _generate(t: dict, task: str) -> dict:
     for p in _sources(t):
         try:
             if p.suffix.lower() in (".html", ".htm", ".mhtml", ".mht"):
-                parts.append(f"[Cuaderno/apuntes: {p.name}]\n" + _html_text(p)[:1_200_000])
+                key = (str(p), p.stat().st_mtime)
+                if key not in _TXT_CACHE:
+                    _TXT_CACHE[key] = _html_text(p)[:1_200_000]
+                parts.append(f"[Cuaderno/apuntes: {p.name}]\n" + _TXT_CACHE[key])
                 continue
             part = documents._file_part(p, client)
             parts.append(part if not isinstance(part, str) else part[:400_000])
@@ -259,8 +276,15 @@ def _generate(t: dict, task: str) -> dict:
                "sin salirte del tema. ")
             + f"Escribe en {lang}. Nada de contenido superficial ni de relleno: calidad de profesor de verdad.\n\n")
     contents = parts + [head + task]
-    cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4, max_output_tokens=60000,
-                                      http_options=types.HttpOptions(timeout=420_000))
+    base = dict(response_mime_type="application/json", temperature=0.4, max_output_tokens=60000,
+                http_options=types.HttpOptions(timeout=420_000))
+    try:
+        budget = {"low": 512, "medium": 2048}.get(think)
+        cfg = types.GenerateContentConfig(**base, thinking_config=types.ThinkingConfig(thinking_budget=budget)) if budget else \
+            types.GenerateContentConfig(**base)
+    except Exception:
+        cfg = types.GenerateContentConfig(**base)
+    plain_cfg = types.GenerateContentConfig(**base)
     last = None
     import time as _t
     tried_busy_count: dict = {}
@@ -275,6 +299,10 @@ def _generate(t: dict, task: str) -> dict:
             except Exception:
                 return _repair_json(txt)
         except Exception as e:
+            if "thinking" in str(e).lower() and cfg is not plain_cfg:
+                cfg = plain_cfg                   # this model doesn't take the thinking setting: same model without it
+                queue_.insert(0, model)
+                continue
             busy_n = tried_busy_count.get(model, 0)
             if any(k in str(e) for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded")) and busy_n < 2:
                 tried_busy_count[model] = busy_n + 1   # Google is busy for a moment: wait and try the same model again
@@ -361,7 +389,58 @@ def _write(t: dict, kind: str, title: str, page: str) -> Path:
     p = documents.unique_path(_folder(t), f"{kind}_{date.today():%Y-%m-%d}", ".html")
     p.write_text(page, encoding="utf-8")
     _open(p)
+    _remember(t, kind, title, p)
     return p
+
+
+_KIND = {"examen": "exam", "test": "test", "resumen": "summary", "plan": "plan", "tarjetas": "flashcards", "historia": "story"}
+
+
+def _remember(t: dict, kind: str, title: str, p: Path):
+    """Everything ZAR creates is kept in its memory (per topic) so it can be reopened without generating it again."""
+    try:
+        st = _state()
+        tt = _topic(st, t["name"])
+        if tt is None:
+            return
+        lib = tt.setdefault("library", [])
+        lib.append({"kind": _KIND.get(kind, kind), "title": title, "file": str(p), "lang": "en" if _is_en(t) else "es",
+                    "focus": t.get("_focus", ""), "created": datetime.now().isoformat(timespec="minutes")})
+        tt["library"] = lib[-200:]
+        _save(st)
+    except Exception as e:
+        _log(f"memoria: {e}")
+
+
+def _saved(t: dict, kind: str = "", lang: str = "", focus=None, max_days: float = 0) -> list:
+    st = _state()
+    tt = _topic(st, t["name"]) or {}
+    out = []
+    for x in reversed(tt.get("library") or []):
+        if kind and x.get("kind") != kind:
+            continue
+        if lang and x.get("lang") != lang:
+            continue
+        if focus is not None and documents._norm(x.get("focus", "")) != documents._norm(focus or ""):
+            continue
+        if max_days:
+            try:
+                if (datetime.now() - datetime.fromisoformat(x["created"])).total_seconds() > max_days * 86400:
+                    continue
+            except Exception:
+                continue
+        if Path(x.get("file", "")).exists():
+            out.append(x)
+    return out
+
+
+def _reuse(t: dict, kind: str, what: str, focus=None, max_days: float = 0):
+    old = _saved(t, kind, "en" if _is_en(t) else "es", focus, max_days)
+    if not old:
+        return None
+    _open(Path(old[0]["file"]))
+    return (f"Ya tenías {what} guardado ({old[0].get('created', '')[:16].replace('T', ' ')}): lo he abierto sin generarlo de nuevo. "
+            "Si quiere uno nuevo, que lo diga y lo hago (regenerate=true).")
 
 
 def _open(p: Path):
@@ -588,7 +667,11 @@ def make_story(t: dict, scope: str = "", style: str = "", narrate: bool = True, 
             f"{'español' if en else 'inglés'} se van añadiendo mientras la cuentas. ")
     if not narrate:
         return head + str(outline.get("spoken", ""))
-    return head + _narrate(t, 0, lang, intro=True)
+    r = _narrate(t, 0, lang, intro=True)
+    st = _state()
+    st["topics"][t["name"]] = t
+    _save(st)
+    return head + r
 
 
 def _finish_story(t: dict, j: dict, outline: dict, scope: str, path: Path, style: str, en: bool):
@@ -732,8 +815,8 @@ def _ensure_lang(c: dict, sfx: str):
         _log(f"traducción de capítulo: {e}")
 
 
-def _narrate(t: dict, i: int, lang: str = "", intro: bool = False) -> str:
-    """Hands ONE chapter to ZAR to tell aloud (the live voice model narrates it)."""
+def _narrate(t: dict, i: int, lang: str = "", intro: bool = False, from_para: int = 0, lead: str = "") -> str:
+    """Hands ONE chapter (from a given paragraph) to ZAR to tell aloud (the live voice model narrates it)."""
     sto = t.get("story") or {}
     chs = sto.get("chapters") or []
     if not chs:
@@ -746,20 +829,40 @@ def _narrate(t: dict, i: int, lang: str = "", intro: bool = False) -> str:
     en = str(lang or sto.get("speak_lang") or sto.get("lang") or "es").lower().startswith(("en", "ing"))
     _ensure_lang(c, "_en" if en else "_es")
     text = c.get("story_en" if en else "story_es") or c.get("story_es") or c.get("story_en") or ""
+    paras = [x for x in re.split(r"\n\s*\n|\n", text) if x.strip()] or [text]
+    from_para = max(0, min(from_para, len(paras) - 1))
+    sto["p0"], sto["np"] = from_para, len(paras)
+    text = "\n\n".join(paras[from_para:])
     keys = c.get("keys_en" if en else "keys_es") or []
     pre = (sto.get("intro_en" if en else "intro_es") or "") if intro and i == 0 else ""
     sty = sto.get("style") or ""
     how = CHISME if (not sty or any(k in sty.lower() for k in ("chisme", "cotilleo", "reality", "isla"))) else sty
-    return (f"NARRA AHORA EN VOZ ALTA el capítulo {i + 1} de {len(chs)} ({c.get('title_en' if en else 'title_es', '')}) "
+    where = "" if from_para == 0 else f" desde el párrafo {from_para + 1} de {len(paras)} (sin contar lo anterior)"
+    return ((lead + " " if lead else "")
+            + f"NARRA AHORA EN VOZ ALTA el capítulo {i + 1} de {len(chs)} ({c.get('title_en' if en else 'title_es', '')}){where} "
             f"{'en inglés' if en else 'en español'}, {how}. Sin decir que estás leyendo, sin saltarte datos (fechas, artículos, "
             "casos, nombres exactos) y sin inventar nada. "
             "ÓRDENES MIENTRAS CUENTAS: «pausa/espera/para» → di solo «vale, en pausa» y espera callado; «sigue/continúa» → "
             "study action=story_resume; «repite lo último / ¿qué has dicho?» → study action=story_back; una PREGUNTA sobre el tema "
             "→ respóndela clara y brevemente con el material y después llama tú mismo a study action=story_resume para seguir; "
+            "«vuelve un poco atrás» → study action=story_rewind amount=little; «vuelve al principio del capítulo» → "
+            "story_rewind amount=chapter_start; «el capítulo anterior» → story_rewind amount=previous_chapter; "
             "«siguiente capítulo» → story_next; «capítulo N» → story_chapter. "
             "Al terminar el capítulo di en una frase las claves y pregunta si sigues; si dice que sí → study action=story_next.\n\n"
             + (f"[INTRO] {pre}\n\n" if pre else "")
-            + f"[CAPÍTULO {i + 1}] {text}\n\n[CLAVES] " + " · ".join(keys))
+            + f"[CAPÍTULO {i + 1}{', desde el párrafo ' + str(from_para + 1) if from_para else ''}] {text}\n\n[CLAVES] " + " · ".join(keys))
+
+
+def _heard_para(sto: dict) -> int:
+    """Paragraph the listener had reached when they cut in (from how much of that narration was actually played)."""
+    p0, np_ = int(sto.get("p0", 0)), int(sto.get("np", 0))
+    if np_ <= 1:                                     # not stored yet: count the paragraphs of the current chapter
+        chs = sto.get("chapters") or []
+        i = min(int(sto.get("i", 0)), max(0, len(chs) - 1))
+        txt = (chs[i].get("story_es") or chs[i].get("story_en") or "") if chs else ""
+        np_ = max(1, len([x for x in re.split(r"\n\s*\n|\n", txt) if x.strip()]))
+    frac = max(0.0, min(1.0, float(LAST_FRAC or 0.0)))
+    return max(p0, min(np_ - 1, p0 + int(frac * (np_ - p0))))
 
 
 def make_summary(t: dict, focus: str = "", length: str = "completo") -> str:
@@ -797,7 +900,20 @@ QUESTION_RULES = """Reglas de calidad de las preguntas (obligatorias):
 
 
 def _questions(t: dict, n: int, types_: str, difficulty: str, purpose: str) -> list:
-    task = (f"Crea {n} preguntas para {purpose}. Tipos: {types_}.\n"
+    """Big sets are asked in two halves AT THE SAME TIME (first / second half of the syllabus): about twice as fast."""
+    if n >= 12:
+        from concurrent.futures import ThreadPoolExecutor
+        h1 = n // 2
+        with ThreadPoolExecutor(2) as ex:
+            f1 = ex.submit(_questions_one, t, h1, types_, difficulty, purpose, "de la PRIMERA MITAD de los apartados del material (en orden)")
+            f2 = ex.submit(_questions_one, t, n - h1, types_, difficulty, purpose, "de la SEGUNDA MITAD de los apartados del material (en orden)")
+            (q1, title), (q2, _) = f1.result(), f2.result()
+        return (q1 + q2)[:n], title
+    return _questions_one(t, n, types_, difficulty, purpose, "")
+
+
+def _questions_one(t: dict, n: int, types_: str, difficulty: str, purpose: str, part: str) -> list:
+    task = (f"Crea {n} preguntas {part} para {purpose}. Tipos: {types_}.\n"
             + QUESTION_RULES.format(level=t.get("level") or "su curso", difficulty=difficulty) +
             """\nDevuelve SOLO JSON:
 {"title":"...","questions":[{"type":"mcq|tf|short|long|problem","topic":"apartado","bloom":"recordar|comprender|aplicar|analizar|evaluar",
@@ -808,15 +924,104 @@ def _questions(t: dict, n: int, types_: str, difficulty: str, purpose: str) -> l
     for _ in range(2):                                   # the model sometimes returns fewer than asked
         if len(qs) >= n:
             break
-        more = _generate(t, task.replace(f"Crea {n} preguntas", f"Crea {n - len(qs)} preguntas NUEVAS (distintas de estas: "
+        more = _generate(t, task.replace(f"Crea {n} preguntas {part}", f"Crea {n - len(qs)} preguntas {part} NUEVAS (distintas de estas: "
                                           + " | ".join(q["question"][:80] for q in qs) + ")"))
         qs += [q for q in (more.get("questions") or []) if q.get("question")]
     return qs[:n], j.get("title")
 
 
+# ───────────────────────── question bank (exams in seconds) ─────────────────────────
+BANK_TARGET = 40
+_REFILLING: set = set()
+_EXAM_TYPES = ("como un examen real del nivel: mayoría de test (mcq) y verdadero/falso (tf), algunas de respuesta corta (short) y "
+               "2-3 de desarrollo o casos prácticos (long/problem) con más puntos")
+
+
+def _bank_sig(t: dict) -> str:
+    try:
+        return "|".join(f"{p.name}:{int(p.stat().st_mtime)}" for p in _sources(t))
+    except Exception:
+        return ""
+
+
+def _bank_take(t: dict, lang: str, n: int):
+    """Takes n ready-made questions from the bank (prepared in the background), varied across the syllabus."""
+    st = _state()
+    tt = _topic(st, t["name"])
+    if tt is None:
+        return None
+    bank = tt.get("bank") or {}
+    if bank.get("sig") != _bank_sig(tt):
+        return None
+    pool = bank.get(lang) or []
+    if len(pool) < n:
+        return None
+    by_topic: dict = {}
+    for q in pool:
+        by_topic.setdefault(q.get("topic", ""), []).append(q)
+    picked = []
+    while len(picked) < n and any(by_topic.values()):     # round-robin over the syllabus parts
+        for k in list(by_topic):
+            if by_topic[k] and len(picked) < n:
+                picked.append(by_topic[k].pop(0))
+    bank[lang] = [q for q in pool if q not in picked]
+    tt["bank"] = bank
+    _save(st)
+    return picked
+
+
+def bank_refill(topic: str, lang: str):
+    """Background: keeps BANK_TARGET exam questions ready for this topic and language."""
+    key = (topic, lang)
+    if key in _REFILLING:
+        return
+    _REFILLING.add(key)
+    try:
+        st = _state()
+        t = _topic(st, topic)
+        if t is None:
+            return
+        sig = _bank_sig(t)
+        bank = t.get("bank") or {}
+        if bank.get("sig") != sig:
+            bank = {"sig": sig}
+        have = len(bank.get(lang) or [])
+        if have >= BANK_TARGET * 0.6:
+            return
+        tl = dict(t, lang=lang)
+        qs, _ = _questions(tl, BANK_TARGET - have, _EXAM_TYPES, "alta, como un examen real", "un banco de preguntas de examen")
+        st = _state()
+        t = _topic(st, topic)
+        if t is None:
+            return
+        b2 = t.get("bank") or {}
+        if b2.get("sig") != sig:
+            b2 = {"sig": sig}
+        b2[lang] = (b2.get(lang) or []) + qs
+        t["bank"] = b2
+        _save(st)
+        _log(f"banco de preguntas ({lang}): {len(b2[lang])} listas")
+    except Exception as e:
+        _log(f"banco de preguntas: {e}")
+    finally:
+        _REFILLING.discard(key)
+
+
+def _bank_refill_bg(t: dict):
+    import threading
+    lang = "en" if _is_en(t) else "es"
+    threading.Thread(target=bank_refill, args=(t["name"], lang), daemon=True, name="zar-bank").start()
+
+
 def make_quiz(t: dict, n: int = 15, difficulty: str = "media-alta", types_: str = "") -> str:
-    qs, title = _questions(t, n, types_ or "mayoría de test (mcq) con alguna de verdadero/falso (tf) y 3-4 de respuesta corta (short)",
-                           difficulty, "un test de autoevaluación")
+    lang_ = "en" if _is_en(t) else "es"
+    pre = None if types_ else _bank_take(t, lang_, n)
+    if pre:
+        qs, title = pre, ("Self-test" if lang_ == "en" else "Test de autoevaluación") + f": {t['name']}"
+    else:
+        qs, title = _questions(t, n, types_ or "mayoría de test (mcq) con alguna de verdadero/falso (tf) y 3-4 de respuesta corta (short)",
+                               difficulty, "un test de autoevaluación")
+    _bank_refill_bg(t)
     data = json.dumps(qs, ensure_ascii=False).replace("</", "<\\/")
     body = "<div class='score noprint' id='score'></div><div id='qs'></div><div class='noprint'><button class='btn' id='fin'>Corregir todo</button><button class='btn sec' id='retry'>Repetir solo las falladas</button><button class='btn' id='rep'>Copiar informe para mi chat de estudios</button></div>"
     script = r"""const Q=%s;let ans={},only=null;const E=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -891,9 +1096,14 @@ def make_exam(t: dict, n: int = 0, minutes: int = 60, fmt: str = "") -> str:
     """Interactive mock exam: answer on the page, instant correction of test questions, self-marking of open ones with
     the model answer and marking criteria, timer and final mark out of 10 (also printable with the answer key)."""
     n = n or 20
-    qs, title = _questions(t, n, fmt or "como un examen real del nivel: mayoría de test (mcq) y verdadero/falso (tf), algunas de respuesta corta "
-                           "(short) y 2-3 de desarrollo o casos prácticos (long/problem) con más puntos; puntúa sobre 10",
-                           "alta, como un examen real", f"un EXAMEN DE SIMULACRO de {minutes} minutos")
+    lang_ = "en" if _is_en(t) else "es"
+    pre = None if fmt else _bank_take(t, lang_, n)
+    if pre:
+        qs, title = pre, ("Mock exam" if lang_ == "en" else "Examen de simulacro") + f": {t['name']}"
+    else:
+        qs, title = _questions(t, n, fmt or _EXAM_TYPES + "; puntúa sobre 10", "alta, como un examen real",
+                               f"un EXAMEN DE SIMULACRO de {minutes} minutos")
+    _bank_refill_bg(t)
     data = json.dumps(qs, ensure_ascii=False).replace("</", "<\\/")
     body = ("<div class='score noprint' id='score'></div>"
             f"<div class='card noprint'>Tienes <b>{minutes} minutos</b>. Pulsa «Empezar» para poner el cronómetro. Las preguntas de test se "
@@ -1033,6 +1243,25 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             cached = bool(t0 and _find_story(t0, a.get("scope") or a.get("focus", ""), a.get("style", "")))
         except Exception:
             cached = False
+    if not cached and act in ("summary", "plan", "flashcards", "exam", "quiz") and not a.get("regenerate"):
+        try:                                        # saved items / ready questions open at once (no background wait)
+            st0 = _state()
+            t0 = _topic(st0, a.get("topic") or "")
+            if t0:
+                t0 = dict(t0, lang=a["lang"]) if a.get("lang") else t0
+                lg0 = "en" if _is_en(t0) else "es"
+                if act in ("exam", "quiz"):
+                    bank = t0.get("bank") or {}
+                    cached = bank.get("sig") == _bank_sig(t0) and len(bank.get(lg0) or []) >= int(a.get("count") or (20 if act == "exam" else 15)) \
+                        and not a.get("types")
+                elif act == "summary":
+                    cached = bool(_saved(t0, "summary", lg0, a.get("focus", "") or a.get("scope", "")))
+                elif act == "flashcards":
+                    cached = bool(_saved(t0, "flashcards", lg0))
+                elif act == "plan" and not a.get("days") and not a.get("hours_per_day"):
+                    cached = bool(_saved(t0, "plan", lg0, None, max_days=2))
+        except Exception:
+            cached = False
     if act in _HEAVY and speak is not None and not cached:
         # long jobs run in the background: the voice chat never waits (or loses the result if the connection renews)
         import threading
@@ -1073,6 +1302,8 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             st["current"] = t["name"]
             _save(st)
             nb = matching_notebooks(t)
+            if nb or t.get("materials"):
+                _bank_refill_bg(t)                      # exams ready in seconds later
             return ((f"(He traído de Descargas: {', '.join(newly)}.) " if newly else "")
                     + f"Tema actual: {_describe(t)}. Materiales: {len(t.get('materials', []))}. "
                     + (f"Cuadernos de este tema que usaré: {', '.join(p.name for p in nb[:5])}. " if nb else
@@ -1159,6 +1390,22 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             t = dict(t, lang=a["lang"])
         n = int(a.get("count") or 0)
         diff = a.get("difficulty") or "media-alta"
+        if not a.get("regenerate"):
+            t["_focus"] = a.get("focus", "") or a.get("scope", "")
+            if act == "summary":
+                r = _reuse(t, "summary", "este resumen", t["_focus"])
+                if r:
+                    return r
+            if act == "plan" and not a.get("days") and not a.get("hours_per_day"):
+                r = _reuse(t, "plan", "un plan de estudio de estos días", None, max_days=2)
+                if r:
+                    return r
+            if act == "flashcards":
+                r = _reuse(t, "flashcards", "estas tarjetas", None)
+                if r:
+                    return r
+        else:
+            t["_focus"] = a.get("focus", "") or a.get("scope", "")
         if act == "plan":
             return make_plan(t, int(a.get("days") or 0), float(a.get("hours_per_day") or 0))
         if act == "summary":
@@ -1180,29 +1427,40 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             threading.Thread(target=work, daemon=True, name="zar-story").start()
             return ("Estoy preparando la historia completa en segundo plano (tarda unos 2–5 minutos porque es larga y en dos idiomas). "
                     "Díselo al usuario en una frase y que mientras tanto puede seguir hablándote; en cuanto esté lista empezarás a contarla.")
-        if act in ("story_resume", "story_back"):
+        if act in ("story_resume", "story_back", "story_rewind"):
             sto = t.get("story") or {}
             chs = sto.get("chapters") or []
             if not chs:
                 return "No hay ninguna historia empezada. Ofrece contarle el cuaderno como una historia."
             i = min(int(sto.get("i", 0)), len(chs) - 1)
-            c = chs[i]
-            en_ = str(a.get("lang") or sto.get("speak_lang") or sto.get("lang") or "es").lower().startswith(("en", "ing"))
-            ref_key = "story_en" if en_ else "story_es"
-            _ensure_lang(c, "_en" if en_ else "_es")
-            heard = (LAST_HEARD or "").strip()
-            tail = heard[-400:]
-            sty = sto.get("style") or ""
-            how = CHISME if (not sty or any(k in sty.lower() for k in ("chisme", "cotilleo", "reality", "isla"))) else sty
-            if act == "story_back":
-                return (f"REPITE en voz alta, {how}, lo último que contaste (lo que el usuario oyó justo antes de cortarte): «{tail or 'el principio del capítulo'}». "
-                        f"Después SIGUE contando el capítulo {i + 1} desde ese punto, sin volver a empezar. Texto del capítulo como referencia:\n\n"
-                        f"{c.get(ref_key, '') or c.get('story_es', '') or c.get('story_en', '')}")
-            return (f"SIGUE contando el capítulo {i + 1} {how}, EXACTAMENTE desde donde el usuario lo dejó de oír"
-                    + (f" (lo último que oyó fue: «…{tail}»)" if tail else "")
-                    + ". Arranca con una muletilla corta de chisme («bueno, pues como te decía…») y no repitas lo ya contado. "
-                      "Al acabar el capítulo, claves en una frase y pregunta si sigues (study action=story_next).\n\nTexto del capítulo:\n\n"
-                    + (c.get(ref_key, "") or c.get("story_es", "") or c.get("story_en", "")))
+            lg = a.get("lang") or ""
+            p = _heard_para(sto)
+            tail = (LAST_HEARD or "").strip()[-300:]
+            if act == "story_resume":
+                r = _narrate(t, i, lg, from_para=p, lead=("SIGUE donde el usuario lo dejó de oír" + (f" (lo último que oyó: «…{tail}»)" if tail else "")
+                                                          + "; arranca con una muletilla corta («bueno, pues como te decía…») y no repitas lo ya contado."))
+            elif act == "story_back":
+                r = _narrate(t, i, lg, from_para=max(0, p - 1), lead="REPITE el último trozo que oyó y sigue desde ahí (sin decir que repites; «a ver, te lo vuelvo a contar…»).")
+            else:
+                amt = str(a.get("amount") or "little").lower()
+                if "prev" in amt or "anterior" in amt:
+                    r = _narrate(t, max(0, i - 1), lg, from_para=0, lead="VUELVE al capítulo anterior desde su principio («vale, rebobinamos al capítulo anterior…»).")
+                elif "start" in amt or "princip" in amt or "inicio" in amt:
+                    r = _narrate(t, i, lg, from_para=0, lead="VUELVE al principio de este capítulo («venga, desde el principio del capítulo…»).")
+                else:
+                    try:
+                        steps = int(re.sub(r"\D", "", amt) or 0)
+                    except ValueError:
+                        steps = 0
+                    back = steps or 2
+                    if p - back < 0 and i > 0 and p == 0:
+                        r = _narrate(t, i - 1, lg, from_para=max(0, int(sto.get("np", 3)) - back),
+                                     lead="VUELVE un poco atrás, al final del capítulo anterior («vale, rebobino un poquito…»).")
+                    else:
+                        r = _narrate(t, i, lg, from_para=max(0, p - back), lead="VUELVE un poco atrás y cuéntalo otra vez desde ahí («vale, rebobino un poquito…»).")
+            st["topics"][t["name"]] = t
+            _save(st)
+            return r
         if act in ("story_next", "story_repeat", "story_chapter"):
             sto = t.get("story") or {}
             i = int(sto.get("i", 0))
@@ -1228,6 +1486,22 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             return make_flashcards(t, n or 30)
         if act in ("oral_quiz", "ask", "questions"):
             return oral_quiz(t, n or 10, diff)
+        if act == "saved":
+            items = _saved(t)[:15]
+            if not items:
+                return "Todavía no hay nada guardado de este tema."
+            names = {"exam": "examen", "test": "test", "summary": "resumen", "plan": "plan", "flashcards": "tarjetas", "story": "historia"}
+            return "Guardado de este tema (más reciente primero): " + "; ".join(
+                f"{names.get(x['kind'], x['kind'])} {x.get('lang', '')} del {x.get('created', '')[:16].replace('T', ' ')}" for x in items)
+        if act == "open_saved":
+            kind = {"examen": "exam", "resumen": "summary", "tarjetas": "flashcards", "historia": "story"}.get(
+                str(a.get("kind") or "").lower(), str(a.get("kind") or "").lower())
+            items = _saved(t, kind)
+            k = max(1, int(a.get("which") or 1))
+            if len(items) < k:
+                return "No encuentro eso guardado. Ofrece crearlo."
+            _open(Path(items[k - 1]["file"]))
+            return f"Abierto: {items[k - 1].get('title', '')} ({items[k - 1].get('created', '')[:16].replace('T', ' ')})."
         if act == "status":
             last = (t.get("progress") or [{}])[-1]
             return (_describe(t) + f". Materiales y cuadernos: {', '.join(p.name for p in _sources(t)) or 'ninguno'}."
@@ -1249,6 +1523,7 @@ STUDY_DECLARATION = {
         "study; add_material (file name) when they mention notes/temario/PDF/slides/photos; plan (study plan until the exam); "
         "summary (professional summary); story (tells the material — or a part of it given in scope, e.g. 'from the start up to Institutional Writers II' — "
         "COMPLETE as an engaging story, in Spanish AND English, opened in Edge, and returns chapter 1 for YOU to narrate aloud; "
+        "story_rewind (amount: little | chapter_start | previous_chapter | a number of paragraphs) = go back in the story; "
         "story_next / story_repeat / story_chapter(chapter) give the next / same / a given chapter to narrate; story_resume = continue "
         "exactly where the listener stopped hearing (after a pause or a question); story_back = repeat the last bit they heard); quiz (interactive test in Edge); exam (printable mock exam with answer key); "
         "flashcards (cards + Anki); oral_quiz (question bank for YOU to ask aloud one by one and correct); "
@@ -1256,11 +1531,13 @@ STUDY_DECLARATION = {
         "it copies a report and opens their Claude study chat to paste it); notebooks (list the notebooks in Documentos\\ZAR\\Cuadernos; "
         "open=true opens the folder); set_chat (url = link of their Claude study chat); open_chat; list; status. "
         "Notebooks in the Cuadernos folder are used AUTOMATICALLY for the matching subject — no need to add them. "
+        "Everything created is SAVED: saved = list it; open_saved(kind, which) = reopen without generating; summary/plan/flashcards asked "
+        "again reopen the saved one unless regenerate=true. "
         "ALWAYS use this tool for exams, tests, questions, plans, summaries or flashcards about a study topic — never improvise questions."),
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | story_resume | story_back | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
+            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | story_resume | story_back | story_rewind | saved | open_saved | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
             "url": {"type": "STRING", "description": "Link of the study chat (set_chat)"},
             "score": {"type": "STRING", "description": "report: result, e.g. '6/10'"},
             "weak": {"type": "STRING", "description": "report: parts of the topic they got wrong"},
@@ -1279,6 +1556,9 @@ STUDY_DECLARATION = {
             "read_aloud": {"type": "BOOLEAN", "description": "story: false = only open it in Edge, don't narrate"},
             "regenerate": {"type": "BOOLEAN", "description": "story: true ONLY if the user explicitly asks for a NEW / different version (otherwise the saved one is reused)"},
             "chapter": {"type": "INTEGER", "description": "story_chapter: chapter number to tell"},
+            "amount": {"type": "STRING", "description": "story_rewind: little | chapter_start | previous_chapter | number of paragraphs"},
+            "kind": {"type": "STRING", "description": "open_saved: exam | test | summary | plan | flashcards | story"},
+            "which": {"type": "INTEGER", "description": "open_saved: 1 = the latest, 2 = the one before…"},
             "lang": {"type": "STRING", "description": "Language of what you create: en (English) | es (Spanish). ALWAYS pass en when the user asks for it in English (exam, test, summary, plan, flashcards, story). On set_topic it becomes the default for that topic."},
             "types": {"type": "STRING", "description": "Question types wanted (test, desarrollo, problemas…)"},
             "notes": {"type": "STRING", "description": "Extra instructions from the student (teacher's style, what goes in the exam…)"},
