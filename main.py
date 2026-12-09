@@ -2501,8 +2501,11 @@ class JarvisLive:
                 if time.monotonic() < self._hold_watch:
                     smp = (raw_in if MIC_AUTO_GAIN else indata)[:, 0].astype(np.float32)
                     lv = float(np.sqrt(np.mean(smp * smp))) if smp.size else 0.0
-                    if lv > max(self._bg_rms * 2.5, BARGE_IN_MIN_RMS * 0.5, 250.0):
+                    # ZAR is silent now: any voice clearly above the room noise is you (relative to YOUR normal level)
+                    if lv > max(self._noise_rms * 3.0, min(self._speech_rms * 0.2, 250.0), 60.0):
                         self._hold_voice += 1
+                        if self._hold_voice >= 6:          # you're still talking: keep listening a bit longer
+                            self._hold_watch = max(self._hold_watch, time.monotonic() + 1.0)
                 self._loud_frames = 0
                 self._prebuffer.clear()
                 if self._vid is not None:
@@ -2553,8 +2556,9 @@ class JarvisLive:
             self._cur_thr = threshold
             self._vmax = max(getattr(self, "_vmax", 0.0), rms)
 
-            if rms > threshold:
-                self._loud_frames += 1
+            self._loud_win = (getattr(self, "_loud_win", []) + [rms > threshold])[-10:]
+            if rms > threshold or (sum(self._loud_win) >= BARGE_IN_FRAMES and self._loud_frames > 0):
+                self._loud_frames = sum(self._loud_win)
                 self._prebuffer.append(data)
                 if self._loud_frames >= BARGE_IN_FRAMES:
                     self._barge_until = now + BARGE_IN_HOLD_S
@@ -2565,6 +2569,7 @@ class JarvisLive:
                     # stop talking right away (don't wait for Gemini) and drop the rest of that answer
                     self._cut_until = now + 8.0
                     loop.call_soon_threadsafe(self._on_barge_in)
+                    self._loud_win = []
                     self._vlog(f"interrupción por volumen (voz {rms:.0f} > umbral {threshold:.0f})")
             else:
                 self._loud_frames = 0
@@ -2736,7 +2741,7 @@ class JarvisLive:
         await asyncio.sleep(1.0)
         held, self._held, self._holding = self._held, [], False
         spoke = self._last_user_text_t > t0 or self._hold_voice >= 6
-        self._vlog(f"tras callarme: transcripción={'sí' if self._last_user_text_t > t0 else 'no'} · tramos de voz={self._hold_voice} "
+        self._vlog(f"tras callarme (umbral de voz {max(self._noise_rms * 3.0, min(self._speech_rms * 0.2, 250.0), 60.0):.0f}): transcripción={'sí' if self._last_user_text_t > t0 else 'no'} · tramos de voz={self._hold_voice} "
                    f"· Gemini cortó={'sí' if self._srv_cut_t >= t0 else 'no'} → {'te escucho' if spoke else 'sigo'}")
         if spoke and self._srv_cut_t < t0:
             self._drop_old = True       # Gemini didn't notice you: drop the rest of the old answer until it ends
