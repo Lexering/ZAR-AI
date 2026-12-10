@@ -1514,7 +1514,7 @@ def _zar_rules() -> str:
         "use the one of their last sentence.\n\n"
         "STUDY (very important): when the user says what they are studying (subject/topic/course/exam date), call "
         "study action=set_topic. When they mention their notes, temario, PDF, slides or photos of notes, call study "
-        "action=add_material with the file name. If they ask you to tell/explain the material (or part of it, e.g. «desde el inicio hasta X») as a story, use study action=story with scope (stories are SAVED: asking again reopens the saved one, in another language it is translated, not rewritten; pass regenerate=true only if they ask for a NEW version); when the chapter text arrives, NARRATE it aloud as juicy gossip (a friend telling an incredible story, exact facts), then ask whether to continue (study action=story_next). While telling it obey: pause → just say «vale, en pausa» and wait; continue → study action=story_resume; repeat the last part → study action=story_back; go back a bit / to the start of the chapter / to the previous chapter → study action=story_rewind (amount little / chapter_start / previous_chapter); «empieza de cero / desde el principio» → study action=story_restart (same story from chapter 1); «hazme una historia NUEVA / otra / vuelve a generarla» → study action=story with regenerate=true; a question about the topic → answer it, then call study action=story_resume yourself. If they ask for a study plan for an exam that is very close, still use study action=plan (it makes an intensive plan). Everything study creates is SAVED: to reopen something already made («ábreme el último examen», «el resumen de ayer») use study action=open_saved (kind, which); to list them, study action=saved. If the user asks for something IN ENGLISH (an exam, test, summary, plan, flashcards…), pass lang=en to study (and lang=es for Spanish); to make English the default for a subject use set_topic with lang=en. For ANY exam, test, quiz, questions, study plan, summary or flashcards about "
+        "action=add_material with the file name. If they ask you to tell/explain the material (or part of it, e.g. «desde el inicio hasta X») as a story, use study action=story with scope (stories are SAVED: asking again reopens the saved one, in another language it is translated, not rewritten; pass regenerate=true only if they ask for a NEW version); when the chapter text arrives, NARRATE it aloud as juicy gossip (a friend telling an incredible story, exact facts), then ask whether to continue (study action=story_next). «léeme / cuéntame / desde el capítulo N» → study action=story_chapter chapter=N (never start from chapter 1 then). While telling it obey: pause → just say «vale, en pausa» and wait; continue → study action=story_resume; repeat the last part → study action=story_back; go back a bit / to the start of the chapter / to the previous chapter → study action=story_rewind (amount little / chapter_start / previous_chapter); «empieza de cero / desde el principio» → study action=story_restart (same story from chapter 1); «hazme una historia NUEVA / otra / vuelve a generarla» → study action=story with regenerate=true; a question about the topic → answer it, then call study action=story_resume yourself. If they ask for a study plan for an exam that is very close, still use study action=plan (it makes an intensive plan). Everything study creates is SAVED: to reopen something already made («ábreme el último examen», «el resumen de ayer») use study action=open_saved (kind, which); to list them, study action=saved. If the user asks for something IN ENGLISH (an exam, test, summary, plan, flashcards…), pass lang=en to study (and lang=es for Spanish); to make English the default for a subject use set_topic with lang=en. For ANY exam, test, quiz, questions, study plan, summary or flashcards about "
         "what they study ALWAYS use study (exam / quiz / plan / summary / flashcards) — NEVER invent questions yourself: yours "
         "end up too basic or off-topic. If they want you to ask questions out loud, call study action=oral_quiz and ask the "
         "returned questions ONE AT A TIME, wait, correct each answer against the key (accept other wording), explain briefly, "
@@ -2124,12 +2124,18 @@ class JarvisLive:
             elif name == "study" and study_mod:
                 if args.get("action") == "add_material" and not args.get("file") and self.ui.current_file:
                     args["file"] = str(self.ui.current_file)
-                result = await loop.run_in_executor(None, lambda: study_mod.study_tool(args, player=self.ui, speak=self.speak))
                 # a chapter is being told: when it ends and the user says nothing, go on to the next one by itself
+                if str(args.get("action", "")).startswith(("story", "historia")):
+                    self._story_active_t = time.monotonic()
+                if time.monotonic() < getattr(self, "_story_cmd_t", 0) + 10 and str(args.get("action", "")).startswith("story"):
+                    result = "Ya está hecho (ZAR lo ha hecho directamente): no digas nada más, la narración llega ahora."
+                else:
+                    result = await loop.run_in_executor(None, lambda: study_mod.study_tool(args, player=self.ui, speak=self.speak))
                 self._story_on = "NARRA AHORA" in str(result)
                 if self._story_on:
                     self._story_since = time.monotonic()
-                    self._story_out = 0
+                    self._story_active_t = time.monotonic()
+                    self._story_paused = False
             elif name == "analyze_document":
                 from actions.documents import analyze_document_tool
                 if not args.get("file") and self.ui.current_file:
@@ -2516,9 +2522,13 @@ class JarvisLive:
                     self._awake_until = now_m + AWAKE_WINDOW_S
 
             if not jarvis_speaking:
-                if time.monotonic() < self._hold_watch:
+                if time.monotonic() < self._hold_watch or time.monotonic() < getattr(self, "_story_listen_until", 0):
                     smp = (raw_in if MIC_AUTO_GAIN else indata)[:, 0].astype(np.float32)
                     lv = float(np.sqrt(np.mean(smp * smp))) if smp.size else 0.0
+                    try:                                   # the local detector also hears what you say now
+                        self._talk_q.put_nowait((indata[:, 0].astype(np.int16).tobytes(), lv))
+                    except Exception:
+                        pass
                     # ZAR is silent now: any voice clearly above the room noise is you (relative to YOUR normal level)
                     if lv > max(self._noise_rms * 3.0, min(self._speech_rms * 0.2, 250.0), 60.0):
                         self._hold_voice += 1
@@ -2542,9 +2552,7 @@ class JarvisLive:
                 try:
                     smp = (raw_in if MIC_AUTO_GAIN else indata)[:, 0].astype(np.float32)
                     lv = float(np.sqrt(np.mean(smp * smp))) if smp.size else 0.0
-                    if lv > 25.0 or getattr(self, "_talk_hot", 0) > 0:     # don't decode pure silence (CPU)
-                        self._talk_hot = 20 if lv > 25.0 else self._talk_hot - 1
-                        self._talk_q.put_nowait((indata[:, 0].astype(np.int16).tobytes(), lv))
+                    self._talk_q.put_nowait((indata[:, 0].astype(np.int16).tobytes(), lv))
                 except Exception:
                     pass
 
@@ -2680,6 +2688,11 @@ class JarvisLive:
             seen = "" if final else txt
             if final:
                 self._vlog(f"el detector oye: «{txt[:80]}»")
+            if not self._is_speaking:
+                if final and self._loop is not None:
+                    self._local_heard_t = time.monotonic()
+                    self._loop.call_soon_threadsafe(self._story_command, txt, "detector local")
+                continue
             words = norm(txt)
             if not words:
                 continue
@@ -2702,6 +2715,7 @@ class JarvisLive:
                 seen, loud = "", []
                 if self._loop is not None:
                     self._loop.call_soon_threadsafe(self._barge_from_words)
+                    self._loop.call_soon_threadsafe(self._story_command, txt, "detector local")
 
     def _barge_from_words(self):
         if time.monotonic() < self._barge_until or not self._is_speaking:
@@ -2750,6 +2764,81 @@ class JarvisLive:
             self._resume_task.cancel()
         self._resume_task = asyncio.ensure_future(self._resume_if_silent(t0, said, text))
 
+    _NUM = {"uno": 1, "una": 1, "primer": 1, "primero": 1, "dos": 2, "segundo": 2, "tres": 3, "tercer": 3, "tercero": 3,
+            "cuatro": 4, "cuarto": 4, "cinco": 5, "quinto": 5, "seis": 6, "sexto": 6, "siete": 7, "septimo": 7, "ocho": 8,
+            "octavo": 8, "nueve": 9, "noveno": 9, "diez": 10, "decimo": 10, "once": 11, "doce": 12, "trece": 13, "catorce": 14,
+            "quince": 15, "dieciseis": 16, "diecisiete": 17, "dieciocho": 18, "diecinueve": 19, "veinte": 20,
+            "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+            "eleven": 11, "twelve": 12}
+
+    def _story_command(self, text: str, src: str):
+        """Story orders are obeyed by ZAR itself (not left to Gemini, which sometimes ignored them):
+        «(léeme / ve al / desde el) capítulo 8», «pausa / para / espera», «sigue», «empieza de cero»."""
+        if study_mod is None or not text or time.monotonic() - getattr(self, "_story_active_t", 0) > 3600:
+            return
+        import unicodedata
+        x = "".join(c for c in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(c) != "Mn")
+        x = x[-160:]
+        cmd = None
+        m = re.search(r"\b(?:capitulo|chapter|capi)\s+(?:numero\s+)?(\d{1,2}|[a-z]+)\b", x)
+        if m:
+            n = int(m.group(1)) if m.group(1).isdigit() else self._NUM.get(m.group(1))
+            if n:
+                cmd = ("story_chapter", n)
+        if cmd is None and re.search(r"\b(?:siguiente capitulo|next chapter|pasa al siguiente)\b", x):
+            cmd = ("story_next", None)
+        elif cmd is None and re.search(r"\b(?:empieza|empezar|empiezalo|cuentala|leela|vuelve)\b.*\b(?:de cero|desde el principio|desde el inicio|del principio)\b|\bdesde cero\b", x):
+            cmd = ("story_restart", None)
+        elif cmd is None and len(x.split()) <= 5 and re.search(
+                r"^\W*(?:oye\s+|zar\s+|vale\s+|venga\s+|eh\s+)?(?:pausa|pausala|para(?!\s+(?:que|el|la|los|las|mi|ti|ser|cuando|eso|esto))"
+                r"|parate|espera|calla|callate|stop|alto)\b", x):
+            cmd = ("pause", None)
+        elif cmd is None and re.search(r"^\W*(?:sigue|siguele|continua|continuala|dale|venga sigue|vale sigue|go on|continue)\b", x.strip()):
+            cmd = ("story_resume", None)
+        if cmd is not None and self._is_speaking:
+            # ZAR's own voice can come back through the mic: an «order» that ZAR itself just said is not an order
+            own = "".join(c for c in unicodedata.normalize("NFD", (self._turn_text + " " + self._prev_text).lower())
+                          if unicodedata.category(c) != "Mn")
+            frag = (m.group(0) if (m and cmd[0] == "story_chapter") else x.strip()[:40])
+            if frag and frag in own:
+                return
+        if cmd is None:
+            if getattr(self, "_story_paused", False) and len(x.split()) >= 3 and src == "transcripción":
+                self._story_paused = False                # in the pause they ask something: let Gemini answer
+                self._story_listen_until = 0.0
+            return
+        key = f"{cmd[0]}{cmd[1]}"
+        if key == getattr(self, "_story_cmd_key", "") and time.monotonic() - getattr(self, "_story_cmd_t", 0) < 8:
+            return                                        # same order heard twice (detector + transcription)
+        self._story_cmd_key, self._story_cmd_t = key, time.monotonic()
+        self._vlog(f"orden de historia ({src}): {cmd[0]}{' ' + str(cmd[1]) if cmd[1] else ''}")
+        self._story_on = False
+        if self._resume_task and not self._resume_task.done():
+            self._resume_task.cancel()
+        self._held, self._holding = [], False
+        self._drop_old = True                             # whatever it was saying: stop
+        self._flush_playback()
+        if cmd[0] == "pause":
+            self._story_paused = True
+            self._story_listen_until = time.monotonic() + 600      # keep the local detector listening for «sigue»
+            return
+        self._story_paused = False
+        asyncio.ensure_future(self._story_do(cmd[0], cmd[1]))
+
+    async def _story_do(self, action: str, chapter):
+        a = {"action": action}
+        if chapter:
+            a["chapter"] = chapter
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(None, lambda: study_mod.study_tool(a, player=self.ui, speak=self.speak))
+        await asyncio.sleep(0.6)
+        self._drop_old = False
+        self._cut_until = 0.0
+        if "NARRA AHORA" in str(result):
+            self._story_on, self._story_since, self._story_active_t = True, time.monotonic(), time.monotonic()
+        self.speak("[SISTEMA — no leas esto en voz alta] El usuario lo acaba de pedir y ya está hecho: empieza YA, sin "
+                   "preguntar ni llamar a herramientas.\n\n" + str(result))
+
     async def _story_autonext(self, t_end: float):
         """End of a chapter: if the user says nothing for a few seconds, ZAR goes on with the next one."""
         await asyncio.sleep(STORY_AUTONEXT_S)
@@ -2759,14 +2848,18 @@ class JarvisLive:
             if not busy:
                 break
             await asyncio.sleep(0.5)
-        if (getattr(self, "_last_user_text_t", 0) > t_end or getattr(self, "_story_on", False)
+        if (getattr(self, "_last_user_text_t", 0) > t_end or getattr(self, "_story_on", False) or getattr(self, "_story_paused", False)
+                or getattr(self, "_local_heard_t", 0) > t_end or getattr(self, "_story_cmd_t", 0) > t_end
                 or getattr(self, "_holding", False) or self.ui.muted or not self.session):
             return                                   # they spoke, or another chapter is already on its way
         self._vlog("historia: sin respuesta al final del capítulo → sigo con el siguiente")
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(None, lambda: study_mod.study_tool({"action": "story_next"}, player=self.ui, speak=self.speak))
         if "NARRA AHORA" not in str(result):
-            return                                   # the story is over (or nothing to tell)
+            if "todos los capítulos" in str(result):  # the story is over: say so instead of going quiet
+                self.speak("[SISTEMA — no leas esto en voz alta] Se ha terminado la historia (era el último capítulo). Díselo "
+                           "con gracia en una o dos frases y ofrécele un test o un examen oral rápido para comprobar lo que recuerda.")
+            return
         self._story_on, self._story_since = True, time.monotonic()
         self.speak("[SISTEMA — no leas esto en voz alta] El usuario no ha contestado: sigue directamente con el siguiente capítulo "
                    "(empieza con algo tipo «bueno, ¿sigo? ¡pues agárrate!»).\n\n" + str(result))
@@ -2777,7 +2870,8 @@ class JarvisLive:
             await asyncio.sleep(0.3)
         await asyncio.sleep(1.0)
         held, self._held, self._holding = self._held, [], False
-        spoke = self._last_user_text_t > t0 or self._hold_voice >= 6
+        spoke = (self._last_user_text_t > t0 or self._hold_voice >= 6 or getattr(self, "_local_heard_t", 0) > t0
+                 or getattr(self, "_story_cmd_t", 0) > t0)
         self._vlog(f"tras callarme (umbral de voz {max(self._noise_rms * 3.0, min(self._speech_rms * 0.2, 250.0), 60.0):.0f}): transcripción={'sí' if self._last_user_text_t > t0 else 'no'} · tramos de voz={self._hold_voice} "
                    f"· Gemini cortó={'sí' if self._srv_cut_t >= t0 else 'no'} → {'te escucho' if spoke else 'sigo'}")
         if spoke and self._srv_cut_t < t0:
@@ -2856,7 +2950,7 @@ class JarvisLive:
                             for i in range(0, len(data), step):
                                 self._held.append(data[i:i + step])
                             data = b""
-                        elif self._drop_old or time.monotonic() < self._cut_until:
+                        elif self._drop_old or time.monotonic() < self._cut_until or getattr(self, "_story_paused", False):
                             data = b""            # the answer you interrupted: don't play the rest
                         for i in range(0, len(data), step):
                             self.audio_in_queue.put_nowait(data[i:i + step])
@@ -2910,6 +3004,7 @@ class JarvisLive:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
                                 in_buf.append(txt)
+                                self._story_command(_join_transcript(in_buf), "transcripción")
                                 if len(re.sub(r"[^\w]", "", txt)) >= 2:
                                     self._last_user_text_t = time.monotonic()
                                     if getattr(self, "_story_on", False) and time.monotonic() - getattr(self, "_story_since", 0) > 3:

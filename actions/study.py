@@ -1718,6 +1718,18 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             return make_summary(t, a.get("focus", "") or a.get("scope", ""), a.get("length") or "completo")
         if act in ("story", "historia"):
             narr = a.get("read_aloud", True) is not False
+            mch = re.search(r"cap[ií]tulo\s+(\d{1,2})", f"{a.get('scope', '')} {a.get('focus', '')}", re.I)
+            want_ch = int(a.get("chapter") or 0) or (int(mch.group(1)) if mch else 0)
+            if want_ch and not a.get("regenerate"):
+                old_sto = _find_story(t, "", a.get("style", "")) if not (t.get("story") or {}).get("chapters") else t["story"]
+                if old_sto and old_sto.get("chapters"):
+                    t["story"] = old_sto
+                    if a.get("lang"):
+                        old_sto["speak_lang"] = a["lang"]
+                    r = _narrate(t, min(want_ch, len(old_sto["chapters"])) - 1, a.get("lang") or "")
+                    st["topics"][t["name"]] = t
+                    _save(st)
+                    return r
             args = (t, a.get("scope") or a.get("focus", ""), a.get("style", ""))
             regen = bool(a.get("regenerate"))
             if speak is None or (not regen and _find_story(t, args[1], args[2])):
@@ -1873,7 +1885,7 @@ STUDY_DECLARATION = {
             "style": {"type": "STRING", "description": "story: extra style wishes"},
             "read_aloud": {"type": "BOOLEAN", "description": "story: false = only open it in Edge, don't narrate"},
             "regenerate": {"type": "BOOLEAN", "description": "story: true ONLY if the user explicitly asks for a NEW / different version (otherwise the saved one is reused)"},
-            "chapter": {"type": "INTEGER", "description": "story_chapter: chapter number to tell"},
+            "chapter": {"type": "INTEGER", "description": "story_chapter / story: chapter number to tell (e.g. «léeme desde el capítulo 8» → 8)"},
             "amount": {"type": "STRING", "description": "story_rewind: little | chapter_start | previous_chapter | number of paragraphs"},
             "kind": {"type": "STRING", "description": "open_saved: exam | test | summary | plan | flashcards | story"},
             "which": {"type": "INTEGER", "description": "open_saved: 1 = the latest, 2 = the one before…"},
