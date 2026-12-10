@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -38,11 +39,28 @@ STATE_FILE = documents._base_dir() / "memory" / "study.json"
 
 
 # ───────────────────────── state ─────────────────────────
+import threading as _threading
+_STATE_LOCK = _threading.RLock()
+
+
 def _state() -> dict:
-    try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {"current": "", "topics": {}}
+    """Read the study memory. If it can't be read (another part of ZAR is saving it right now) try again,
+    and NEVER treat an existing file as empty: that used to wipe every topic and story."""
+    for k in range(20):
+        try:
+            with _STATE_LOCK:
+                return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            break
+        except Exception:
+            time.sleep(0.1)
+    if STATE_FILE.exists():
+        bak = STATE_FILE.with_suffix(".bak")
+        try:
+            return json.loads(bak.read_text(encoding="utf-8"))           # last good copy
+        except Exception:
+            pass
+    return {"current": "", "topics": {}}
 
 
 def _save(st: dict):
@@ -57,8 +75,58 @@ def _save(st: dict):
             else:
                 lib.append(cur)
             tt["stories"] = lib[-12:]
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(st, indent=2, ensure_ascii=False), encoding="utf-8")
+    with _STATE_LOCK:
+        _keep_written_chapters(st)
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if not (st.get("topics") or {}) and STATE_FILE.exists():
+            try:                                          # never replace saved topics with an empty memory
+                if (json.loads(STATE_FILE.read_text(encoding="utf-8")).get("topics") or {}):
+                    return
+            except Exception:
+                pass
+        topics = {}
+        for name, tt in (st.get("topics") or {}).items():
+            if isinstance(tt, dict) and "_lang_orig" in tt:   # «this one in English» must not change the topic's language
+                tt = {k: v for k, v in tt.items() if k != "_lang_orig"}
+                tt["lang"] = st["topics"][name]["_lang_orig"]
+            topics[name] = tt
+        data = json.dumps(dict(st, topics=topics), indent=2, ensure_ascii=False)
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(data, encoding="utf-8")           # write aside, then swap in one go (never half a file)
+        for k in range(10):
+            try:
+                os.replace(tmp, STATE_FILE)
+                break
+            except PermissionError:                       # Windows: the file is being read this instant
+                time.sleep(0.1)
+        try:
+            STATE_FILE.with_suffix(".bak").write_text(data, encoding="utf-8")
+        except Exception:
+            pass
+
+
+def _keep_written_chapters(st: dict):
+    """The rest of a story is written in the background while ZAR tells it. If this save comes from an older copy of
+    the state, keep the chapters already written on disk instead of overwriting them with empty ones."""
+    try:
+        disk = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    for name, tt in (st.get("topics") or {}).items():
+        dt = (disk.get("topics") or {}).get(name) or {}
+        written = {}
+        for x in ([dt.get("story")] if dt.get("story") else []) + (dt.get("stories") or []):
+            if x and x.get("file"):
+                written.setdefault(x["file"], x.get("chapters") or [])
+        for x in ([tt.get("story")] if tt.get("story") else []) + (tt.get("stories") or []):
+            if not x or x.get("file") not in written:
+                continue
+            old_chs = written[x["file"]]
+            for k, c in enumerate(x.get("chapters") or []):
+                if k < len(old_chs):
+                    for key in ("story_es", "story_en", "keys_es", "keys_en", "title_es", "title_en"):
+                        if not c.get(key) and old_chs[k].get(key):
+                            c[key] = old_chs[k][key]
 
 
 def _topic(st: dict, name: str = "") -> dict | None:
@@ -859,6 +927,14 @@ def make_story(t: dict, scope: str = "", style: str = "", narrate: bool = True, 
 
 
 def _finish_story(t: dict, j: dict, outline: dict, scope: str, path: Path, style: str, en: bool):
+    _writer_busy.add(str(path))
+    try:
+        _finish_story_(t, j, outline, scope, path, style, en)
+    finally:
+        _writer_busy.discard(str(path))
+
+
+def _finish_story_(t: dict, j: dict, outline: dict, scope: str, path: Path, style: str, en: bool):
     sfx, other = ("_en", "_es") if en else ("_es", "_en")
     chs = j["chapters"]
 
@@ -1013,6 +1089,11 @@ def _narrate(t: dict, i: int, lang: str = "", intro: bool = False, from_para: in
     en = str(lang or sto.get("speak_lang") or sto.get("lang") or "es").lower().startswith(("en", "ing"))
     _ensure_lang(c, "_en" if en else "_es")
     text = c.get("story_en" if en else "story_es") or c.get("story_es") or c.get("story_en") or ""
+    if not text.strip():
+        _restart_story_writer(t)
+        return (f"El capítulo {i + 1} todavía no está escrito (Gemini va lento ahora mismo). Dile en una frase que lo estás "
+                f"terminando y que en un minuto sigues; cuando te lo pida (o si se queda callado un rato), llama a study action=story_chapter "
+                f"chapter={i + 1}.")
     paras = [x for x in re.split(r"\n\s*\n|\n", text) if x.strip()] or [text]
     from_para = max(0, min(from_para, len(paras) - 1))
     sto["p0"], sto["np"] = from_para, len(paras)
@@ -1032,9 +1113,36 @@ def _narrate(t: dict, i: int, lang: str = "", intro: bool = False, from_para: in
             "«vuelve un poco atrás» → study action=story_rewind amount=little; «vuelve al principio del capítulo» → "
             "story_rewind amount=chapter_start; «el capítulo anterior» → story_rewind amount=previous_chapter; "
             "«siguiente capítulo» → story_next; «capítulo N» → story_chapter. "
-            "Al terminar el capítulo di en una frase las claves y pregunta si sigues; si dice que sí → study action=story_next.\n\n"
+            "Al terminar el capítulo di en UNA frase las claves y «¿seguimos?»; si dice que sí → study action=story_next. "
+            "Si no contesta, ZAR sigue solo con el siguiente capítulo (no hace falta que hagas nada).\n\n"
             + (f"[INTRO] {pre}\n\n" if pre else "")
             + f"[CAPÍTULO {i + 1}{', desde el párrafo ' + str(from_para + 1) if from_para else ''}] {text}\n\n[CLAVES] " + " · ".join(keys))
+
+
+_writer_busy = set()
+
+
+def _restart_story_writer(t: dict):
+    """A chapter is missing and nobody is writing it (the background writer failed): start writing the rest again."""
+    sto = t.get("story") or {}
+    key = sto.get("file", "")
+    if not key or key in _writer_busy:
+        return
+    chs = sto.get("chapters") or []
+    if all(c.get("story_es") or c.get("story_en") for c in chs):
+        return
+    import threading
+    en = sto.get("lang") == "en"
+    j = {"title" + ("_en" if en else "_es"): sto.get("title", ""), "intro_es": sto.get("intro_es", ""),
+         "intro_en": sto.get("intro_en", ""), "chapters": chs, "_lang": sto.get("lang", "es")}
+
+    def run():
+        _writer_busy.add(key)
+        try:
+            _finish_story(dict(t), j, {"chapters": chs}, sto.get("scope", ""), Path(key), sto.get("style", ""), en)
+        finally:
+            _writer_busy.discard(key)
+    threading.Thread(target=run, daemon=True, name="zar-story-rest").start()
 
 
 def _heard_para(sto: dict) -> int:
@@ -1585,7 +1693,7 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             return f"Materiales del tema: {', '.join(Path(m).name for m in t['materials']) or 'ninguno'}."
         _save(st)
         if a.get("lang"):                                # this request in a given language (topic setting untouched)
-            t = dict(t, lang=a["lang"])
+            t = dict(t, lang=a["lang"], _lang_orig=t.get("lang", ""))
         n = int(a.get("count") or 0)
         diff = a.get("difficulty") or "media-alta"
         if not a.get("regenerate"):

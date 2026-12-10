@@ -230,6 +230,7 @@ BARGE_IN_ECHO_RATIO = 1.8      # Cuántas veces más fuerte que su propio eco ti
 BARGE_IN_FRAMES     = 4        # Bloques seguidos (~64 ms cada uno) por encima del umbral para cortarle
 BARGE_IN_VOICE_RATIO = 2.2     # Tu voz debe sonar este número de veces más fuerte que el eco de lo que ZAR dice EN ESE MOMENTO
 RESUME_AFTER_S      = 3.5      # Si le cortas y no dices nada en estos segundos, ZAR sigue donde lo dejó
+STORY_AUTONEXT_S = 5.0      # end of a story chapter: seconds of silence before ZAR goes on by itself
 BARGE_IN_HOLD_S     = 2.5      # Segundos que el micro queda abierto tras detectar que le hablas
 
 # Sensibilidad del micro: sube tu voz automáticamente si el micro del portátil capta bajo
@@ -2124,6 +2125,11 @@ class JarvisLive:
                 if args.get("action") == "add_material" and not args.get("file") and self.ui.current_file:
                     args["file"] = str(self.ui.current_file)
                 result = await loop.run_in_executor(None, lambda: study_mod.study_tool(args, player=self.ui, speak=self.speak))
+                # a chapter is being told: when it ends and the user says nothing, go on to the next one by itself
+                self._story_on = "NARRA AHORA" in str(result)
+                if self._story_on:
+                    self._story_since = time.monotonic()
+                    self._story_out = 0
             elif name == "analyze_document":
                 from actions.documents import analyze_document_tool
                 if not args.get("file") and self.ui.current_file:
@@ -2744,6 +2750,27 @@ class JarvisLive:
             self._resume_task.cancel()
         self._resume_task = asyncio.ensure_future(self._resume_if_silent(t0, said, text))
 
+    async def _story_autonext(self, t_end: float):
+        """End of a chapter: if the user says nothing for a few seconds, ZAR goes on with the next one."""
+        await asyncio.sleep(STORY_AUTONEXT_S)
+        while True:
+            with self._speaking_lock:
+                busy = self._is_speaking
+            if not busy:
+                break
+            await asyncio.sleep(0.5)
+        if (getattr(self, "_last_user_text_t", 0) > t_end or getattr(self, "_story_on", False)
+                or getattr(self, "_holding", False) or self.ui.muted or not self.session):
+            return                                   # they spoke, or another chapter is already on its way
+        self._vlog("historia: sin respuesta al final del capítulo → sigo con el siguiente")
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(None, lambda: study_mod.study_tool({"action": "story_next"}, player=self.ui, speak=self.speak))
+        if "NARRA AHORA" not in str(result):
+            return                                   # the story is over (or nothing to tell)
+        self._story_on, self._story_since = True, time.monotonic()
+        self.speak("[SISTEMA — no leas esto en voz alta] El usuario no ha contestado: sigue directamente con el siguiente capítulo "
+                   "(empieza con algo tipo «bueno, ¿sigo? ¡pues agárrate!»).\n\n" + str(result))
+
     async def _resume_if_silent(self, t0: float, said: str, full: str):
         await asyncio.sleep(RESUME_AFTER_S)
         while time.monotonic() < self._barge_until:          # mic still open for you
@@ -2885,6 +2912,8 @@ class JarvisLive:
                                 in_buf.append(txt)
                                 if len(re.sub(r"[^\w]", "", txt)) >= 2:
                                     self._last_user_text_t = time.monotonic()
+                                    if getattr(self, "_story_on", False) and time.monotonic() - getattr(self, "_story_since", 0) > 3:
+                                        self._story_on = False      # they spoke (pausa, pregunta, «sí»…): the model decides
 
                         if sc.turn_complete:
                             self._cut_until = 0.0
@@ -2908,6 +2937,10 @@ class JarvisLive:
                             in_buf = []
 
                             full_out = _join_transcript(out_buf)
+                            if getattr(self, "_story_on", False) and len(full_out) > 250:
+                                self._story_on = False              # the chapter has been told
+                                t_end = time.monotonic()
+                                asyncio.create_task(self._story_autonext(t_end))
                             if full_out:
                                 self.ui.write_log(f"ZAR: {full_out}")
                                 emit_log(f"ZAR: {full_out}")
