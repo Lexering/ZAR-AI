@@ -1184,8 +1184,9 @@ def _narrate(t: dict, i: int, lang: str = "", intro: bool = False, from_para: in
             "study action=story_resume; «repite lo último» → study action=story_back; una PREGUNTA sobre el tema → respóndela breve "
             "y luego study action=story_resume; «vuelve un poco atrás» → story_rewind amount=little; «al principio del capítulo» → "
             "story_rewind amount=chapter_start; «el capítulo anterior» → story_rewind amount=previous_chapter; «siguiente capítulo» → "
-            "story_next; «capítulo N» → story_chapter. Al terminar, lee también las CLAVES tal cual y di solo «¿seguimos?». "
-            "Si no contesta, ZAR sigue solo con el siguiente capítulo.\n\n"
+            "story_next; «capítulo N» → story_chapter. LAS PREGUNTAS DEL TEXTO (¿y sabes qué pasó?, ¿quién manda aquí?…) SON PARTE DE LA "
+            "LECTURA: léelas y SIGUE leyendo sin parar ni esperar respuesta. Al terminar, lee las CLAVES tal cual y PARA, sin preguntar "
+            "nada: ZAR pasa solo al siguiente capítulo.\n\n"
             + (f"[INTRO] {pre}\n\n" if pre else "")
             + f"[CAPÍTULO {i + 1}{', desde el párrafo ' + str(from_para + 1) if from_para else ''}] {text}\n\n[CLAVES] " + " · ".join(keys))
 
@@ -1214,6 +1215,70 @@ def _restart_story_writer(t: dict):
         finally:
             _writer_busy.discard(key)
     threading.Thread(target=run, daemon=True, name="zar-story-rest").start()
+
+
+def _cur_chapter_paras():
+    st = _state()
+    t = _topic(st)
+    sto = (t or {}).get("story") or {}
+    chs = sto.get("chapters") or []
+    i = min(int(sto.get("i", 0)), len(chs) - 1)
+    if i < 0:
+        return st, t, []
+    en = str(sto.get("speak_lang") or sto.get("lang") or "es").lower().startswith(("en", "ing"))
+    text = chs[i].get("story_en" if en else "story_es") or chs[i].get("story_es") or chs[i].get("story_en") or ""
+    return st, t, [x for x in re.split(r"\n\s*\n|\n", text) if x.strip()]
+
+
+def _sentences(p: str) -> list[str]:
+    return [x for x in re.split(r"(?<=[.!?…])\s+", p.strip()) if x.strip()]
+
+
+def story_progress(said: str) -> tuple[int, int, int]:
+    """(paragraph, sentence in it, paragraphs) where ZAR stopped reading, from the words it actually said.
+    Used to notice that ZAR stopped in the middle (for example after a question in the text)."""
+    try:
+        _, t, paras = _cur_chapter_paras()
+        if not paras:
+            return (0, 0, 0)
+        norm = lambda x: [w for w in re.split(r"[^a-z0-9]+", documents._norm(x)) if len(w) > 2]
+        tail = norm(said)[-8:]
+        p0 = int(((t or {}).get("story") or {}).get("p0", 0))
+        best, score = (p0, 0), 0.0
+        for k in range(p0, len(paras)):
+            for j, sen in enumerate(_sentences(paras[k])):
+                ws = norm(sen)
+                if not ws:
+                    continue
+                # how well the END of what was said matches the END of this sentence
+                end = ws[-len(tail):] if len(ws) >= len(tail) else ws
+                sc = len(set(tail[-len(end):]) & set(end)) / max(1, len(end))
+                if sc >= score and sc >= 0.5:
+                    best, score = (k, j), sc
+        return (best[0], best[1], len(paras))
+    except Exception:
+        return (0, 0, 0)
+
+
+def continue_reading(para: int, sent: int) -> str:
+    """ZAR stopped in the middle of a chapter: carry on from the sentence after the last one it read."""
+    st, t, paras = _cur_chapter_paras()
+    if not t or not paras:
+        return ""
+    sens = _sentences(paras[para]) if para < len(paras) else []
+    if sent + 1 < len(sens):
+        start_para, rest = para, " ".join(sens[sent + 1:])
+    else:
+        start_para, rest = para + 1, None
+    if start_para >= len(paras):
+        return ""
+    r = _narrate(t, int(t["story"].get("i", 0)), from_para=start_para,
+                 lead="SIGUE LEYENDO sin decir nada antes (ni «sigo», ni comentarios), justo desde aquí:")
+    if rest:
+        r = r.replace(paras[start_para], rest, 1)
+    st["topics"][t["name"]] = t
+    _save(st)
+    return r
 
 
 def _heard_para(sto: dict) -> int:

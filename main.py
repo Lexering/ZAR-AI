@@ -230,7 +230,8 @@ BARGE_IN_ECHO_RATIO = 1.8      # Cuántas veces más fuerte que su propio eco ti
 BARGE_IN_FRAMES     = 4        # Bloques seguidos (~64 ms cada uno) por encima del umbral para cortarle
 BARGE_IN_VOICE_RATIO = 2.2     # Tu voz debe sonar este número de veces más fuerte que el eco de lo que ZAR dice EN ESE MOMENTO
 RESUME_AFTER_S      = 3.5      # Si le cortas y no dices nada en estos segundos, ZAR sigue donde lo dejó
-STORY_AUTONEXT_S = 5.0      # end of a story chapter: seconds of silence before ZAR goes on by itself
+STORY_AUTONEXT_S = 2.0      # end of a story chapter: seconds of silence before ZAR goes on by itself
+STORY_MIDGAP_S = 0.8        # it stopped in the middle (a question in the text): carry on almost at once
 BARGE_IN_HOLD_S     = 2.5      # Segundos que el micro queda abierto tras detectar que le hablas
 
 # Sensibilidad del micro: sube tu voz automáticamente si el micro del portátil capta bajo
@@ -2850,9 +2851,13 @@ class JarvisLive:
         self.speak("[SISTEMA — no leas esto en voz alta] El usuario lo acaba de pedir y ya está hecho: empieza YA, sin "
                    "preguntar ni llamar a herramientas.\n\n" + str(result))
 
-    async def _story_autonext(self, t_end: float):
-        """End of a chapter: if the user says nothing for a few seconds, ZAR goes on with the next one."""
-        await asyncio.sleep(STORY_AUTONEXT_S)
+    async def _story_autonext(self, t_end: float, said: str = ""):
+        """ZAR stopped reading. If it stopped in the MIDDLE of the chapter (e.g. after a question in the text) it carries
+        on at once from the next paragraph; at the end of the chapter it goes on with the next one. Unless the user speaks."""
+        reached, sent, total = (study_mod.story_progress(said) if (study_mod and said) else (0, 0, 0))
+        n_sent = len(study_mod._sentences(study_mod._cur_chapter_paras()[2][reached])) if total else 0
+        mid = total > 0 and (reached < total - 1 or sent < n_sent - 1)
+        await asyncio.sleep(STORY_MIDGAP_S if mid else STORY_AUTONEXT_S)
         while True:
             with self._speaking_lock:
                 busy = self._is_speaking
@@ -2863,8 +2868,15 @@ class JarvisLive:
                 or getattr(self, "_local_heard_t", 0) > t_end or getattr(self, "_story_cmd_t", 0) > t_end
                 or getattr(self, "_holding", False) or self.ui.muted or not self.session):
             return                                   # they spoke, or another chapter is already on its way
-        self._vlog("historia: sin respuesta al final del capítulo → sigo con el siguiente")
         loop = asyncio.get_event_loop()
+        if mid:
+            self._vlog(f"historia: se paró a mitad del capítulo (párrafo {reached + 1} de {total}) → sigo leyendo")
+            result = await loop.run_in_executor(None, lambda: study_mod.continue_reading(reached, sent))
+            if "NARRA AHORA" in str(result):
+                self._story_on, self._story_since = True, time.monotonic()
+                self.speak("[SISTEMA — no leas esto en voz alta] No te pares en las preguntas del texto: sigue leyendo.\n\n" + str(result))
+            return
+        self._vlog("historia: final del capítulo → sigo con el siguiente")
         result = await loop.run_in_executor(None, lambda: study_mod.study_tool({"action": "story_next"}, player=self.ui, speak=self.speak))
         if "NARRA AHORA" not in str(result):
             if "todos los capítulos" in str(result):  # the story is over: say so instead of going quiet
@@ -3045,10 +3057,10 @@ class JarvisLive:
                             in_buf = []
 
                             full_out = _join_transcript(out_buf)
-                            if getattr(self, "_story_on", False) and len(full_out) > 250:
-                                self._story_on = False              # the chapter has been told
+                            if getattr(self, "_story_on", False) and len(full_out) > 120:
+                                self._story_on = False              # this part of the chapter has been read
                                 t_end = time.monotonic()
-                                asyncio.create_task(self._story_autonext(t_end))
+                                asyncio.create_task(self._story_autonext(t_end, full_out))
                             if full_out:
                                 self.ui.write_log(f"ZAR: {full_out}")
                                 emit_log(f"ZAR: {full_out}")
