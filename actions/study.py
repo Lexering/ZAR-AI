@@ -819,14 +819,86 @@ def _story_chapters(t: dict, outline: dict, a: int, b: int, style: str, en: bool
     return res
 
 
+_STORY_GENERIC = {"histo", "cuent", "cuade", "capit", "chapt", "desde", "hasta", "leeme", "lee", "conta", "narra", "story",
+                  "inici", "princ", "final", "sigue", "conti", "ultim", "guard", "anter", "otra", "misma", "espan", "ingle",
+                  "engli", "spani", "chism", "reali", "toda", "todo", "entera", "compl", "estab", "conta", "conto", "conte"}
+
+
+def _story_from_html(p: Path) -> dict | None:
+    """Rebuild a saved story from its page (when the study memory lost it)."""
+    try:
+        h = p.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return None
+    def txt(x):
+        return html.unescape(re.sub(r"<[^>]+>", "", x)).strip()
+    chs = []
+    for blk in re.findall(r"<div class='ch'>(.*?)(?=<div class='ch'>|<h2><span class='es'>Epílogo|</body>|$)", h, re.S):
+        c = {}
+        for lg in ("es", "en"):
+            mt = re.search(rf"<h2>.*?<span class='{lg}'>\d+\.\s*(.*?)</span>", blk, re.S)
+            if mt:
+                c["title_" + lg] = txt(mt.group(1))
+            mb = re.search(rf"<div class='{lg}'>(.*?)<div class='box keys'>(.*?)</div></div>", blk, re.S)
+            if mb:
+                c["story_" + lg] = "\n\n".join(txt(x) for x in re.findall(r"<p>(.*?)</p>", mb.group(1), re.S) if txt(x))
+                c["keys_" + lg] = [txt(x) for x in re.findall(r"<li>(.*?)</li>", mb.group(2), re.S) if txt(x)]
+        if c.get("title_es") or c.get("title_en"):
+            chs.append(c)
+    if not chs or not any(c.get("story_es") or c.get("story_en") for c in chs):
+        return None
+    mt = re.search(r"<title>(.*?)</title>", h, re.S)
+    intro = re.search(r"<div class='box'><span class='es'>(.*?)</span><span class='en'>(.*?)</span>", h, re.S)
+    return {"chapters": chs, "i": 0, "title": txt(mt.group(1)) if mt else p.stem, "file": str(p), "style": "",
+            "lang": "es" if any(c.get("story_es") for c in chs) else "en", "scope": "",
+            "created": datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec="minutes"),
+            "intro_es": txt(intro.group(1)) if intro else "", "intro_en": txt(intro.group(2)) if intro else "",
+            "total": len(chs), "recovered": True}
+
+
+def _all_stories(t: dict) -> list:
+    """Every saved story this topic can use: its own, then other topics' (same subject saved under another name),
+    then any story page on disk the memory forgot. Newest last."""
+    own = [x for x in (t.get("stories") or []) if x.get("chapters")]
+    if t.get("story") and t["story"].get("chapters") and all(x.get("file") != t["story"].get("file") for x in own):
+        own.append(t["story"])
+    if own:
+        return own
+    st = _state()
+    others = []
+    for name, tt in (st.get("topics") or {}).items():
+        if documents._norm(name) == documents._norm(t.get("name", "")):
+            continue
+        same = _words(name) & _words(t.get("name", ""))
+        for x in (tt.get("stories") or []) + ([tt["story"]] if tt.get("story") else []):
+            if x and x.get("chapters") and same and all(o.get("file") != x.get("file") for o in others):
+                others.append(x)
+    if others:
+        return others
+    found = []
+    try:
+        base = documents.output_dir() / "Estudio"
+        mine = documents._norm(documents.safe_name(t.get("name", ""), "tema"))
+        pages = sorted(base.glob("*/historia_*.html"), key=lambda q: q.stat().st_mtime)
+        pages = [q for q in pages if documents._norm(q.parent.name) == mine] or pages
+        for q in pages[-6:]:
+            x = _story_from_html(q)
+            if x:
+                found.append(x)
+        if found:
+            _log(f"historias recuperadas de las páginas guardadas: {len(found)}")
+    except Exception as e:
+        _log(f"no pude buscar historias en disco: {e}")
+    return found
+
+
 def _find_story(t: dict, scope: str, style: str):
     """A story already made for this topic (same part of the material) — reused instead of generating it again."""
-    lib = [x for x in (t.get("stories") or []) if x.get("chapters")]
-    if t.get("story") and t["story"].get("chapters") and all(x.get("file") != t["story"].get("file") for x in lib):
-        lib.append(t["story"])
+    lib = _all_stories(t)
     if not lib:
         return None
-    want = _words(scope)
+    want = _words(scope) - _STORY_GENERIC
+    want = {w for w in want if not w.isdigit()}
     best, score = None, -1.0
     for x in lib:
         have = _words(x.get("scope", ""))
@@ -1694,6 +1766,11 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
         _save(st)
         if a.get("lang"):                                # this request in a given language (topic setting untouched)
             t = dict(t, lang=a["lang"], _lang_orig=t.get("lang", ""))
+        if act.startswith("story") and act != "story" and not (t.get("story") or {}).get("chapters"):
+            found = _find_story(t, "", "")               # the memory lost which story was on: take the saved one
+            if found:
+                t["story"] = found
+                st["topics"][t["name"]] = t
         n = int(a.get("count") or 0)
         diff = a.get("difficulty") or "media-alta"
         if not a.get("regenerate"):
