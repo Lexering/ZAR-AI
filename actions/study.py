@@ -1234,6 +1234,42 @@ def _sentences(p: str) -> list[str]:
     return [x for x in re.split(r"(?<=[.!?…])\s+", p.strip()) if x.strip()]
 
 
+def reading_plan() -> dict | None:
+    """What the last «NARRA AHORA» handed out, for the reading voice: chapter title, paragraphs from where it starts, keys."""
+    try:
+        t = _topic(_state())
+        sto = (t or {}).get("story") or {}
+        chs = sto.get("chapters") or []
+        i = int(sto.get("i", 0))
+        if not (0 <= i < len(chs)):
+            return None
+        c = chs[i]
+        en = str(sto.get("speak_lang") or sto.get("lang") or "es").lower().startswith(("en", "ing"))
+        sfx = "_en" if en else "_es"
+        text = c.get("story" + sfx) or c.get("story_es") or c.get("story_en") or ""
+        paras = [x for x in re.split(r"\n\s*\n|\n", text) if x.strip()]
+        p0 = max(0, min(int(sto.get("p0", 0)), len(paras) - 1)) if paras else 0
+        keys = c.get("keys" + sfx) or c.get("keys_es") or []
+        return {"i": i, "total": len(chs), "p0": p0, "paras": paras, "lang": "en" if en else "es",
+                "title": c.get("title" + sfx) or c.get("title_es") or "", "keys": [str(k) for k in keys if k]}
+    except Exception as e:
+        _log(f"plan de lectura: {e}")
+        return None
+
+
+def set_read_position(para: int):
+    """The reading voice was paused at this paragraph: «sigue / repite / vuelve atrás» start from here."""
+    try:
+        st = _state()
+        t = _topic(st)
+        if t and t.get("story"):
+            t["story"]["p0"] = int(para)
+            st["topics"][t["name"]] = t
+            _save(st)
+    except Exception:
+        pass
+
+
 def story_progress(said: str) -> tuple[int, int, int]:
     """(paragraph, sentence in it, paragraphs) where ZAR stopped reading, from the words it actually said.
     Used to notice that ZAR stopped in the middle (for example after a question in the text)."""

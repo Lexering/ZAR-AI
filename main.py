@@ -456,6 +456,18 @@ try:
 except Exception as _e:
     print(f"[ZAR] Study tools disabled: {_e}")
     study_mod = None
+try:
+    from actions import reader as reader_mod      # reads story chapters word for word with a reading voice
+    try:
+        import edge_tts as _et, miniaudio as _ma  # noqa: F401
+    except Exception:                             # the update didn't install them: do it in the background
+        import subprocess as _sp, threading as _th
+        _th.Thread(target=lambda: _sp.run([sys.executable, "-m", "pip", "install", "-q", "edge-tts", "miniaudio"],
+                                          capture_output=True, timeout=600,
+                                          creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0)), daemon=True).start()
+except Exception as _e:
+    print(f"[ZAR] Voz de lectura no disponible: {_e}")
+    reader_mod = None
 
 
 def get_base_dir():
@@ -1637,6 +1649,8 @@ class JarvisLive:
         self._turn_text = ""          # what ZAR is saying in the current answer (transcript so far)
         self._last_user_text_t = 0.0
         self._resume_task = None
+        self._reader = None
+        self._reading_quiet = False
         self._holding = False          # after you cut in: ZAR's remaining voice is kept here, not played
         self._held: list[bytes] = []
         self._held_done = False        # Gemini finished that answer while it was held
@@ -2131,11 +2145,25 @@ class JarvisLive:
                 else:
                     self._story_active_t = 0.0                # they moved on to something else: no story orders now
                     self._story_paused, self._story_on = False, False
-                if time.monotonic() < getattr(self, "_story_cmd_t", 0) + 10 and str(args.get("action", "")).startswith("story"):
-                    result = "Ya está hecho (ZAR lo ha hecho directamente): no digas nada más, la narración llega ahora."
+                act_ = str(args.get("action", ""))
+                rd = self._reader
+                if rd is not None and rd.active and act_.startswith("story"):
+                    self._sync_read_position()            # «repite / atrás / sigue» start from what the voice was reading
+                if time.monotonic() < getattr(self, "_story_cmd_t", 0) + 10 and act_.startswith("story"):
+                    result = "Ya está hecho (ZAR lo ha hecho directamente): no digas nada más."
+                elif act_ == "story_resume" and rd is not None and rd.active and rd.paused:
+                    rd.resume()
+                    self._reading_quiet = True
+                    result = self._READING_MSG
+                elif not act_.startswith("story") and rd is not None and rd.active:
+                    rd.stop()                                 # they asked for something else: stop reading
+                    self._reading_quiet = False
+                    result = await loop.run_in_executor(None, lambda: study_mod.study_tool(args, player=self.ui, speak=self.speak))
                 else:
                     result = await loop.run_in_executor(None, lambda: study_mod.study_tool(args, player=self.ui, speak=self.speak))
-                self._story_on = "NARRA AHORA" in str(result)
+                if "NARRA AHORA" in str(result) and self._start_reading():
+                    result = self._READING_MSG
+                self._story_on = "NARRA AHORA" in str(result)       # (only when Gemini itself reads)
                 if self._story_on:
                     self._story_since = time.monotonic()
                     self._story_active_t = time.monotonic()
@@ -2753,6 +2781,8 @@ class JarvisLive:
         if study_mod is not None:
             study_mod.LAST_HEARD = said
             study_mod.LAST_FRAC = min(1.0, played / rx)
+        if self._reader is not None and self._reader.active and not self._reader.paused:
+            self._reader.pause("barge")
         held = []
         while not self.audio_in_queue.empty():
             try:
@@ -2830,6 +2860,17 @@ class JarvisLive:
         if self._is_speaking or self._turn_rx > 0:
             self._drop_old = True                         # what it was saying right now: stop (until that answer ends)
         self._flush_playback()
+        rd = self._reader
+        if cmd[0] == "pause" and rd is not None and rd.active:
+            rd.pause("explicit")
+            self._sync_read_position()
+        if cmd[0] == "story_resume" and rd is not None and rd.active and rd.paused:
+            rd.resume()
+            self._reading_quiet = True
+            self._story_paused = False
+            return
+        if cmd[0] != "pause" and rd is not None and rd.active:
+            self._sync_read_position()
         if cmd[0] == "pause":
             self._story_paused = True                     # only stops ZAR from going on with the next chapter by itself
             self._story_listen_until = time.monotonic() + 120      # keep the local detector listening for «sigue»
@@ -2846,10 +2887,92 @@ class JarvisLive:
         await asyncio.sleep(0.6)
         self._drop_old = False
         self._cut_until = 0.0
+        if "NARRA AHORA" in str(result) and self._start_reading():
+            return
         if "NARRA AHORA" in str(result):
             self._story_on, self._story_since, self._story_active_t = True, time.monotonic(), time.monotonic()
         self.speak("[SISTEMA — no leas esto en voz alta] El usuario lo acaba de pedir y ya está hecho: empieza YA, sin "
                    "preguntar ni llamar a herramientas.\n\n" + str(result))
+
+    _READING_MSG = ("ZAR ya lo está leyendo en voz alta con su voz de lectura, palabra por palabra. Tú NO digas nada (ni «vale», "
+                    "ni comentarios): quédate en silencio hasta que el usuario te hable. Si te pregunta algo, contesta breve.")
+
+    def _reader_busy(self) -> bool:
+        rd = self._reader
+        return bool(self._reading_quiet and rd is not None and rd.active and not rd.paused)
+
+    def _start_reading(self) -> bool:
+        """study handed out a chapter: the reading voice reads it WORD FOR WORD (Gemini only for questions).
+        False → no reading voice here: Gemini reads it as before."""
+        if (reader_mod is None or study_mod is None or not reader_mod.available()
+                or time.monotonic() < getattr(self, "_reader_off_until", 0)):
+            return False
+        plan = study_mod.reading_plan()
+        if not plan or not plan["paras"]:
+            return False
+        es = plan["lang"] != "en"
+        paras = plan["paras"][plan["p0"]:]
+        head = [(f"Capítulo {plan['i'] + 1}. " if es else f"Chapter {plan['i'] + 1}. ") + plan["title"]] if plan["p0"] == 0 else []
+        tail = [("Claves del capítulo: " if es else "Key points: ") + ". ".join(plan["keys"])] if plan["keys"] else []
+        self._read_map = (plan["p0"], len(head), len(paras))
+        if self._reader is None:
+            self._reader = reader_mod.Reader(put=lambda b: self.audio_in_queue.put_nowait(b),
+                                             queue_empty=lambda: self.audio_in_queue.empty(),
+                                             log_fn=lambda m: self._vlog("lectura: " + m),
+                                             on_text=self._reader_text)
+        self._story_on = False
+        self._story_paused = False
+        self._story_active_t = time.monotonic()
+        self._reading_quiet = True
+        self._drop_old = False
+        self._reader.start(reader_mod.units(head + paras + tail), plan["lang"], on_end=self._reading_ended)
+        self._vlog(f"lectura: capítulo {plan['i'] + 1} desde el párrafo {plan['p0'] + 1}, con la voz de lectura")
+        return True
+
+    def _reader_text(self, text: str):
+        """What the reading voice is saying now: lets the echo filters tell its words from yours."""
+        self._prev_text = self._turn_text
+        self._turn_text = text
+
+    def _sync_read_position(self):
+        """Tell study which paragraph the reading voice is on (so «repite / atrás / sigue» start there)."""
+        rd, m = self._reader, getattr(self, "_read_map", None)
+        if rd is None or not m or study_mod is None:
+            return
+        p0, nhead, n = m
+        para = p0 + min(max(0, rd.paragraph() - nhead), max(0, n - 1))
+        study_mod.LAST_FRAC = 0.0
+        study_mod.set_read_position(para)
+
+    def _reading_ended(self, failed: bool, at: int):
+        self._reading_quiet = False
+        if self._turn_done_event:
+            self._turn_done_event.set()
+        if failed:
+            # no reading voice works here (no internet for it / no voice): Gemini reads, as before
+            self._reader_off_until = time.monotonic() + 600
+            self._sync_read_position()
+            self._vlog("lectura: sin voz de lectura → lee Gemini")
+            res = study_mod.study_tool({"action": "story_resume"}, player=self.ui, speak=self.speak)
+            if "NARRA AHORA" in str(res):
+                self._story_on, self._story_since = True, time.monotonic()
+                self.speak("[SISTEMA — no leas esto en voz alta] Lee el texto PALABRA POR PALABRA, sin resumir.\n\n" + str(res))
+            return
+        self._vlog("lectura: capítulo terminado")
+        asyncio.ensure_future(self._story_autonext(time.monotonic(), ""))
+
+    async def _reader_resume_later(self, t_answer: float):
+        """After Gemini answered your question, the reading voice goes on if you say nothing more."""
+        await asyncio.sleep(2.5)
+        rd = self._reader
+        while self._is_speaking:
+            await asyncio.sleep(0.3)
+        if (rd is None or not rd.active or not rd.paused or rd.reason not in ("user", "barge")
+                or getattr(self, "_last_user_text_t", 0) > t_answer or getattr(self, "_local_heard_t", 0) > t_answer):
+            return
+        self._vlog("lectura: sigo leyendo tras tu pregunta")
+        rd.resume()
+        self._reading_quiet = True
 
     async def _story_autonext(self, t_end: float, said: str = ""):
         """ZAR stopped reading. If it stopped in the MIDDLE of the chapter (e.g. after a question in the text) it carries
@@ -2872,13 +2995,18 @@ class JarvisLive:
         if mid:
             self._vlog(f"historia: se paró a mitad del capítulo (párrafo {reached + 1} de {total}) → sigo leyendo")
             result = await loop.run_in_executor(None, lambda: study_mod.continue_reading(reached, sent))
+            if "NARRA AHORA" in str(result) and self._start_reading():
+                return
             if "NARRA AHORA" in str(result):
                 self._story_on, self._story_since = True, time.monotonic()
                 self.speak("[SISTEMA — no leas esto en voz alta] No te pares en las preguntas del texto: sigue leyendo.\n\n" + str(result))
             return
         self._vlog("historia: final del capítulo → sigo con el siguiente")
         result = await loop.run_in_executor(None, lambda: study_mod.study_tool({"action": "story_next"}, player=self.ui, speak=self.speak))
+        if "NARRA AHORA" in str(result) and self._start_reading():
+            return
         if "NARRA AHORA" not in str(result):
+            self._reading_quiet = False
             if "todos los capítulos" in str(result):  # the story is over: say so instead of going quiet
                 self.speak("[SISTEMA — no leas esto en voz alta] Se ha terminado la historia (era el último capítulo). Díselo "
                            "con gracia en una o dos frases y ofrécele un test o un examen oral rápido para comprobar lo que recuerda.")
@@ -2897,8 +3025,12 @@ class JarvisLive:
                  or getattr(self, "_story_cmd_t", 0) > t0)
         self._vlog(f"tras callarme (umbral de voz {max(self._noise_rms * 3.0, min(self._speech_rms * 0.2, 250.0), 60.0):.0f}): transcripción={'sí' if self._last_user_text_t > t0 else 'no'} · tramos de voz={self._hold_voice} "
                    f"· Gemini cortó={'sí' if self._srv_cut_t >= t0 else 'no'} → {'te escucho' if spoke else 'sigo'}")
-        if spoke and self._srv_cut_t < t0:
+        reading = self._reader is not None and self._reader.active
+        if spoke and self._srv_cut_t < t0 and not reading:
             self._drop_old = True       # Gemini didn't notice you: drop the rest of the old answer until it ends
+        if spoke and self._reader is not None and self._reader.active and self._reader.paused:
+            self._reader.reason = "user"
+            self._reading_quiet = False                       # Gemini answers what you said
         if spoke or not self.session:
             if self._held_done:
                 self._turn_rx = self._turn_play = 0
@@ -2906,6 +3038,11 @@ class JarvisLive:
             return                                            # you did say something: Gemini answers that
         print("[ZAR] No has dicho nada tras cortarme: sigo donde lo dejé")
         self._cut_until = 0.0
+        rd = self._reader
+        if rd is not None and rd.active and rd.paused and rd.reason == "barge":
+            rd.resume()                                       # the reading voice goes on (repeats the cut sentence)
+            self._reading_quiet = True
+            return
         if held and self._srv_cut_t < t0:
             # Gemini never stopped: just play the rest of the answer from the exact point it was cut
             for ch in held:
@@ -2975,7 +3112,7 @@ class JarvisLive:
                             for i in range(0, len(data), step):
                                 self._held.append(data[i:i + step])
                             data = b""
-                        elif self._drop_old or time.monotonic() < self._cut_until:
+                        elif self._drop_old or time.monotonic() < self._cut_until or self._reader_busy():
                             data = b""            # the answer you interrupted: don't play the rest
                         for i in range(0, len(data), step):
                             self.audio_in_queue.put_nowait(data[i:i + step])
@@ -3030,6 +3167,11 @@ class JarvisLive:
                             if txt:
                                 in_buf.append(txt)
                                 self._story_command(_join_transcript(in_buf), "transcripción")
+                                rd = self._reader
+                                if (rd is not None and rd.active and not rd.paused and len(re.sub(r"[^\w ]", "", txt).split()) >= 2):
+                                    rd.pause("user")
+                                    self._reading_quiet = False
+                                    self._flush_playback()
                                 if len(re.sub(r"[^\w]", "", txt)) >= 2:
                                     self._last_user_text_t = time.monotonic()
                                     if getattr(self, "_story_on", False) and time.monotonic() - getattr(self, "_story_since", 0) > 3:
@@ -3057,6 +3199,9 @@ class JarvisLive:
                             in_buf = []
 
                             full_out = _join_transcript(out_buf)
+                            rd = self._reader
+                            if rd is not None and rd.active and rd.paused and rd.reason in ("user", "barge"):
+                                asyncio.create_task(self._reader_resume_later(time.monotonic()))
                             if getattr(self, "_story_on", False) and len(full_out) > 120:
                                 self._story_on = False              # this part of the chapter has been read
                                 t_end = time.monotonic()

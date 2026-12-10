@@ -45,3 +45,5 @@ pdf2docx
 pywin32
 openpyxl
 pypdf
+edge-tts
+miniaudio
