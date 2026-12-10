@@ -1527,7 +1527,7 @@ def _zar_rules() -> str:
         "use the one of their last sentence.\n\n"
         "STUDY (very important): when the user says what they are studying (subject/topic/course/exam date), call "
         "study action=set_topic. When they mention their notes, temario, PDF, slides or photos of notes, call study "
-        "action=add_material with the file name. If they ask you to tell/explain the material (or part of it, e.g. «desde el inicio hasta X») as a story, use study action=story with scope (stories are SAVED: asking again reopens the saved one, in another language it is translated, not rewritten; pass regenerate=true only if they ask for a NEW version); when the chapter text arrives, NARRATE it aloud as juicy gossip (a friend telling an incredible story, exact facts), then ask whether to continue (study action=story_next). «léeme / cuéntame / desde el capítulo N» → study action=story_chapter chapter=N (never start from chapter 1 then). If they ask you to speak faster / slower / at normal speed, call study action=voice_speed with speed (faster|slower|normal or a number like 1.2). When a chapter text arrives, READ IT WORD FOR WORD exactly as written (it is the document): do not explain, summarise, rephrase or add anything. If they mention the story you were telling them / the saved story, ALWAYS call study (action=story, or story_chapter with the chapter): it finds every saved story, even from another topic name; never say it isn't saved without calling it. While telling it obey: pause → just say «vale, en pausa» and wait; continue → study action=story_resume; repeat the last part → study action=story_back; go back a bit / to the start of the chapter / to the previous chapter → study action=story_rewind (amount little / chapter_start / previous_chapter); «empieza de cero / desde el principio» → study action=story_restart (same story from chapter 1); «hazme una historia NUEVA / otra / vuelve a generarla» → study action=story with regenerate=true; a question about the topic → answer it, then call study action=story_resume yourself. If they ask for a study plan for an exam that is very close, still use study action=plan (it makes an intensive plan). Everything study creates is SAVED: to reopen something already made («ábreme el último examen», «el resumen de ayer») use study action=open_saved (kind, which); to list them, study action=saved. If the user asks for something IN ENGLISH (an exam, test, summary, plan, flashcards…), pass lang=en to study (and lang=es for Spanish); to make English the default for a subject use set_topic with lang=en. For ANY exam, test, quiz, questions, study plan, summary or flashcards about "
+        "action=add_material with the file name. If they ask you to tell/explain the material (or part of it, e.g. «desde el inicio hasta X») as a story, use study action=story with scope (stories are SAVED: asking again reopens the saved one, in another language it is translated, not rewritten; pass regenerate=true only if they ask for a NEW version); when the chapter text arrives, NARRATE it aloud as juicy gossip (a friend telling an incredible story, exact facts), then ask whether to continue (study action=story_next). «léeme / cuéntame / desde el capítulo N» → study action=story_chapter chapter=N (never start from chapter 1 then). DOCUMENTS: «léeme el documento / el cuaderno / el PDF (completo)» → study action=read_doc (name = which one, if they say it; scope = «desde X hasta Y» if they say it; resume=true for «sigue leyendo el documento»): ZAR reads it WORD FOR WORD with its reading voice. «cuéntamelo en cotilleo / en modo chisme / como chisme» → study action=story full=true (the WHOLE document retold in gossip tone, nothing summarised; name / scope the same way). If they ask you to speak faster / slower / at normal speed, call study action=voice_speed with speed (faster|slower|normal or a number like 1.2). When a chapter text arrives, READ IT WORD FOR WORD exactly as written (it is the document): do not explain, summarise, rephrase or add anything. If they mention the story you were telling them / the saved story, ALWAYS call study (action=story, or story_chapter with the chapter): it finds every saved story, even from another topic name; never say it isn't saved without calling it. While telling it obey: pause → just say «vale, en pausa» and wait; continue → study action=story_resume; repeat the last part → study action=story_back; go back a bit / to the start of the chapter / to the previous chapter → study action=story_rewind (amount little / chapter_start / previous_chapter); «empieza de cero / desde el principio» → study action=story_restart (same story from chapter 1); «hazme una historia NUEVA / otra / vuelve a generarla» → study action=story with regenerate=true; a question about the topic → answer it, then call study action=story_resume yourself. If they ask for a study plan for an exam that is very close, still use study action=plan (it makes an intensive plan). Everything study creates is SAVED: to reopen something already made («ábreme el último examen», «el resumen de ayer») use study action=open_saved (kind, which); to list them, study action=saved. If the user asks for something IN ENGLISH (an exam, test, summary, plan, flashcards…), pass lang=en to study (and lang=es for Spanish); to make English the default for a subject use set_topic with lang=en. For ANY exam, test, quiz, questions, study plan, summary or flashcards about "
         "what they study ALWAYS use study (exam / quiz / plan / summary / flashcards) — NEVER invent questions yourself: yours "
         "end up too basic or off-topic. If they want you to ask questions out loud, call study action=oral_quiz and ask the "
         "returned questions ONE AT A TIME, wait, correct each answer against the key (accept other wording), explain briefly, "
@@ -2147,7 +2147,7 @@ class JarvisLive:
                     self._story_paused, self._story_on = False, False
                 act_ = str(args.get("action", ""))
                 rd = self._reader
-                if rd is not None and rd.active and act_.startswith("story"):
+                if rd is not None and rd.active and (act_.startswith("story") or act_ == "read_doc"):
                     self._sync_read_position()            # «repite / atrás / sigue» start from what the voice was reading
                 if time.monotonic() < getattr(self, "_story_cmd_t", 0) + 10 and act_.startswith("story"):
                     result = "Ya está hecho (ZAR lo ha hecho directamente): no digas nada más."
@@ -2155,7 +2155,7 @@ class JarvisLive:
                     rd.resume()
                     self._reading_quiet = True
                     result = self._READING_MSG
-                elif not act_.startswith("story") and rd is not None and rd.active:
+                elif not (act_.startswith("story") or act_ == "read_doc") and rd is not None and rd.active:
                     rd.stop()                                 # they asked for something else: stop reading
                     self._reading_quiet = False
                     result = await loop.run_in_executor(None, lambda: study_mod.study_tool(args, player=self.ui, speak=self.speak))
@@ -2163,6 +2163,10 @@ class JarvisLive:
                     result = await loop.run_in_executor(None, lambda: study_mod.study_tool(args, player=self.ui, speak=self.speak))
                 if "NARRA AHORA" in str(result) and self._start_reading():
                     result = self._READING_MSG
+                elif str(result).startswith("LEER DOCUMENTO"):
+                    result = (self._READING_MSG if self._start_doc_reading() else
+                              "No tengo voz de lectura en este ordenador ahora mismo (falta internet o las voces de Windows en ese "
+                              "idioma). Díselo y ofrécele contárselo en modo cotilleo completo (study action=story full=true).")
                 self._story_on = "NARRA AHORA" in str(result)       # (only when Gemini itself reads)
                 if self._story_on:
                     self._story_since = time.monotonic()
@@ -2915,6 +2919,7 @@ class JarvisLive:
         head = [(f"Capítulo {plan['i'] + 1}. " if es else f"Chapter {plan['i'] + 1}. ") + plan["title"]] if plan["p0"] == 0 else []
         tail = [("Claves del capítulo: " if es else "Key points: ") + ". ".join(plan["keys"])] if plan["keys"] else []
         self._read_map = (plan["p0"], len(head), len(paras))
+        self._reading_kind = "story"
         if self._reader is None:
             self._reader = reader_mod.Reader(put=lambda b: self.audio_in_queue.put_nowait(b),
                                              queue_empty=lambda: self.audio_in_queue.empty(),
@@ -2929,6 +2934,38 @@ class JarvisLive:
         self._vlog(f"lectura: capítulo {plan['i'] + 1} desde el párrafo {plan['p0'] + 1}, con la voz de lectura")
         return True
 
+    def _start_doc_reading(self) -> bool:
+        """Read a whole document word for word with the reading voice."""
+        if reader_mod is None or study_mod is None or not reader_mod.available():
+            return False
+        plan = study_mod.doc_plan()
+        if not plan or not plan.get("paras"):
+            return False
+        if self._reader is None:
+            self._reader = reader_mod.Reader(put=lambda b: self.audio_in_queue.put_nowait(b),
+                                             queue_empty=lambda: self.audio_in_queue.empty(),
+                                             log_fn=lambda m: self._vlog("lectura: " + m),
+                                             on_text=self._reader_text)
+        self._reading_kind, self._doc_start = "doc", int(plan.get("start", 0))
+        self._story_on = self._story_paused = False
+        self._story_active_t = time.monotonic()          # «pausa / sigue» work while reading
+        self._reading_quiet, self._drop_old = True, False
+        self._reader.start(reader_mod.units(plan["paras"][self._doc_start:]), plan.get("lang", "es"), on_end=self._doc_read_ended)
+        self._vlog(f"lectura: documento desde el párrafo {self._doc_start + 1}")
+        return True
+
+    def _doc_read_ended(self, failed: bool, at: int):
+        self._reading_quiet = False
+        if self._turn_done_event:
+            self._turn_done_event.set()
+        self._sync_read_position()
+        if failed:
+            self.speak("[SISTEMA — no leas esto en voz alta] No hay voz de lectura ahora (sin internet o sin voces). Díselo en una "
+                       "frase y ofrécele contárselo en modo cotilleo completo.")
+        else:
+            self.speak("[SISTEMA — no leas esto en voz alta] Has terminado de leer el documento entero. Díselo en una frase y "
+                       "ofrécele un test rápido o la versión cotilleo.")
+
     def _reader_text(self, text: str):
         """What the reading voice is saying now: lets the echo filters tell its words from yours."""
         self._prev_text = self._turn_text
@@ -2937,6 +2974,10 @@ class JarvisLive:
     def _sync_read_position(self):
         """Tell study which paragraph the reading voice is on (so «repite / atrás / sigue» start there)."""
         rd, m = self._reader, getattr(self, "_read_map", None)
+        if getattr(self, "_reading_kind", "story") == "doc":
+            if rd is not None and study_mod is not None:
+                study_mod.set_doc_position(getattr(self, "_doc_start", 0) + rd.paragraph())
+            return
         if rd is None or not m or study_mod is None:
             return
         p0, nhead, n = m

@@ -471,14 +471,14 @@ def set_hf_token(token: str) -> str:
     return "Token de Hugging Face guardado: si Gemini no puede, usaré Hugging Face (también para las imágenes)."
 
 
-def _generate(t: dict, task: str, think: str = "low", part=None, keywords: str = "") -> dict:
+def _generate(t: dict, task: str, think: str = "low", part=None, keywords: str = "", own_text: str | None = None) -> dict:
     """Asks Gemini with the student's own materials attached (PDFs and images directly, the rest as text).
     part / keywords: send only a slice / the relevant passages of text notebooks (fewer tokens = faster, no quota block)."""
     from google.genai import types
     client = documents._gemini()
     parts, blobs, est = [], [], 0
     pdf_txt: list = []
-    for p in _sources(t):
+    for p in ([] if own_text is not None else _sources(t)):
         try:
             if p.suffix.lower() in (".html", ".htm", ".mhtml", ".mht", ".txt", ".md"):
                 key = (str(p), p.stat().st_mtime)
@@ -499,7 +499,10 @@ def _generate(t: dict, task: str, think: str = "low", part=None, keywords: str =
                 est += max(2000, p.stat().st_size // 40)
         except Exception as e:
             print(f"[ZAR] Estudio: no pude leer {p.name}: {e}")
-    texts = _select_text(blobs, part, keywords) if (part or keywords) else _select_text(blobs)
+    if own_text is not None:
+        texts = [own_text]
+    else:
+        texts = _select_text(blobs, part, keywords) if (part or keywords) else _select_text(blobs)
     est += sum(len(x) for x in texts) // 4 + len(task) // 4 + 1500
     parts = texts + parts
     has_mat = bool(parts)
@@ -1027,13 +1030,20 @@ def _finish_story_(t: dict, j: dict, outline: dict, scope: str, path: Path, styl
             a = missing[0]
             b = min(a + STORY_BATCH, len(chs))
             missing = [k for k in missing if k >= b]
+            full = bool(chs[a].get("src"))
+            if full:
+                b = min(a + 2, len(chs))                     # whole fragments are long: 2 per call
+                missing = [k for k, c in enumerate(chs) if k >= b and not (c.get("story_es") or c.get("story_en"))]
+            write = (lambda: _full_chapters(t, chs, a, b, en)) if full else (lambda: _story_chapters(t, outline, a, b, style, en))
             try:
-                part = _story_chapters(t, outline, a, b, style, en)
+                part = write()
             except Exception as e:
                 _log(f"historia: capítulos {a + 1}-{b} fallaron ({e}); reintento")
-                part = _story_chapters(t, outline, a, b, style, en)
+                part = write()
             for c, w in zip(chs[a:b], part):
                 c["story" + sfx], c["keys" + sfx] = w.get("story", ""), w.get("keys") or []
+                if full and w.get("title"):
+                    c["title" + sfx] = w["title"]
             publish()
             _log(f"historia: capítulos {a + 1}-{b} escritos")
         for c in chs:                                   # the other language, one chapter at a time (short answers)
@@ -1268,6 +1278,232 @@ def set_read_position(para: int):
             _save(st)
     except Exception:
         pass
+
+
+# ───────────────────────── reading documents ─────────────────────────
+_DOC_CACHE: dict = {}
+_ES_MARK = re.compile(r"[¿¡ñáéíóú]|\b(el|la|los|las|del|que|una|por|para|con|según|también|está|son|sus|lo|al|se|es|y|en|un|de)\b", re.I)
+_EN_MARK = re.compile(r"\b(the|of|and|is|are|was|were|to|in|it|has|have|with|by|for|which|that|this|on|be)\b", re.I)
+
+
+def _doc_candidates(t: dict | None) -> list[Path]:
+    out = list(_sources(t)) if t else []
+    for d in notebook_dirs():
+        try:
+            out += [q for q in d.rglob("*") if q.suffix.lower() in (".html", ".htm", ".pdf", ".docx", ".txt", ".md")]
+        except Exception:
+            pass
+    try:
+        dl = Path.home() / "Downloads"
+        out += [q for q in dl.glob("*") if q.suffix.lower() in (".html", ".htm", ".pdf", ".docx", ".txt", ".md")]
+    except Exception:
+        pass
+    seen, res = set(), []
+    for q in out:
+        k = str(q).lower()
+        if k not in seen and q.exists():
+            seen.add(k)
+            res.append(q)
+    return res
+
+
+def _pick_doc(t: dict | None, name: str = "") -> Path | None:
+    """«el documento que te he pasado» = the material added last (else the newest notebook of the topic);
+    with a name → the file whose name matches it best."""
+    cands = _doc_candidates(t)
+    if not cands:
+        return None
+    if name.strip():
+        want = _words(name) - _STORY_GENERIC - {"docum", "archi", "pasad", "leeme", "entero", "compl"}
+        if want:
+            best = max(cands, key=lambda q: (len(want & _words(q.stem)), q.stat().st_mtime))
+            if want & _words(best.stem):
+                return best
+    mats = [Path(x) for x in (t or {}).get("materials", []) if Path(x).exists()]
+    if mats:
+        return mats[-1]
+    own = list(_sources(t)) if t else []
+    return max(own or cands, key=lambda q: q.stat().st_mtime)
+
+
+def _readable_paras(p: Path, lang: str = "es") -> list[str]:
+    """The document as paragraphs to read aloud, in one language (bilingual notebooks: only that language's text)."""
+    key = (str(p), p.stat().st_mtime, lang)
+    if key in _DOC_CACHE:
+        return _DOC_CACHE[key]
+    ext = p.suffix.lower()
+    if ext in (".html", ".htm"):
+        raw = p.read_text(encoding="utf-8", errors="ignore")
+        body = re.sub(r"(?is)<style.*?</style>|<svg.*?</svg>|<!--.*?-->", " ", raw)
+        strings = []
+        for js in re.findall(r"(?is)<script[^>]*>(.*?)</script>", body):
+            for m in re.finditer(r'"((?:[^"\\]|\\.){12,})"', js):
+                sx = m.group(1)
+                if re.search(r"[{};=<>]|function|\bvar\b|querySelector|innerHTML", sx) and len(re.findall(r"[A-Za-zÁÉÍÓÚáéíóúñ]{3,}", sx)) < 4:
+                    continue
+                try:
+                    sx = json.loads('"' + sx + '"')
+                except Exception:
+                    pass
+                strings.append(sx)
+        vis = re.sub(r"(?is)<script.*?</script>", " ", body)
+        vis = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h\d|tr|section)>", "\n", vis)
+        vis = html.unescape(re.sub(r"(?s)<[^>]+>", " ", vis))
+        lines = [re.sub(r"\s+", " ", x).strip() for x in vis.split("\n")] + [re.sub(r"<[^>]+>", " ", html.unescape(x)).strip() for x in strings]
+        def lang_of(x):
+            e = len(_ES_MARK.findall(x))
+            n = len(_EN_MARK.findall(x))
+            return "es" if e > n else ("en" if n > e else "both")
+        tags = [lang_of(x) for x in lines]
+        n_es, n_en = tags.count("es"), tags.count("en")
+        if n_es >= 20 and n_en >= 20:                     # bilingual notebook: keep one language (+ names/numbers)
+            lines = [x for x, g in zip(lines, tags) if g in (lang, "both")]
+        text = "\n".join(lines)
+    elif ext == ".pdf":
+        text = _pdf_text(p)
+    else:
+        text = documents.read_text(p)
+    paras, seen = [], set()
+    for x in re.split(r"\n\s*\n|\n", text):
+        x = re.sub(r"\s+", " ", x).strip()
+        if len(x.split()) < 2 and not re.match(r"^[A-ZÁÉÍÓÚ0-9]", x):
+            continue                                      # buttons, icons, stray symbols
+        k = documents._norm(x)
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        paras.append(x)
+    _DOC_CACHE[key] = paras
+    return paras
+
+
+def _cut_scope(paras: list[str], scope: str) -> list[str]:
+    """«desde X (hasta Y)» → only that part."""
+    m = re.search(r"(?:desde|from)\s+(?:el |la |los |las |the )?(.+?)(?:\s+(?:hasta|to|until)\s+(?:el |la |the )?(.+))?$", scope or "", re.I)
+    if not m:
+        return paras
+    def find(words, start=0):
+        w = _words(words) - _STORY_GENERIC
+        if not w:
+            return None
+        for k in range(start, len(paras)):
+            if len(w & _words(paras[k])) >= max(1, (len(w) + 1) // 2):
+                return k
+        return None
+    a = find(m.group(1)) or 0
+    b = find(m.group(2), a + 1) if m.group(2) else None
+    if b is not None:                                    # «hasta X» includes X's section: up to the next heading-ish line
+        nxt = next((k for k in range(b + 1, len(paras)) if len(paras[k].split()) <= 8 and paras[k][:1].isupper()), len(paras))
+        return paras[a:nxt]
+    return paras[a:]
+
+
+def read_doc(t: dict | None, name: str = "", lang: str = "es", scope: str = "", resume: bool = False) -> str:
+    st = _state()
+    rd = (t or {}).get("reading") or {}
+    p = Path(rd["file"]) if (resume and rd.get("file") and Path(rd["file"]).exists()) else _pick_doc(t, name)
+    if p is None:
+        return "No encuentro ningún documento. Pídele que lo guarde en Documentos\\ZAR\\Cuadernos o en Descargas."
+    lang = "en" if str(lang or rd.get("lang") or "es").lower().startswith(("en", "ing")) else "es"
+    paras = _readable_paras(p, lang)
+    if not paras:
+        return f"No he podido sacar texto de {p.name}."
+    start = 0
+    if resume and rd.get("file") == str(p):
+        start = int(rd.get("pos", 0))
+    elif scope:
+        part = _cut_scope(paras, scope)
+        start = paras.index(part[0]) if part else 0
+    _DOC_CACHE["__plan__"] = {"file": str(p), "paras": paras, "start": start, "lang": lang}
+    if t:
+        t["reading"] = {"file": str(p), "pos": start, "lang": lang, "n": len(paras)}
+        st["topics"][t["name"]] = t
+        _save(st)
+    words = sum(len(x.split()) for x in paras[start:])
+    _log(f"lectura literal: {p.name}, desde el párrafo {start + 1} de {len(paras)}")
+    return (f"LEER DOCUMENTO: {p.name} — {len(paras) - start} párrafos (~{max(1, round(words / 160))} min de lectura), "
+            "palabra por palabra con la voz de lectura.")
+
+
+def doc_plan() -> dict | None:
+    return _DOC_CACHE.get("__plan__")
+
+
+def set_doc_position(pos: int):
+    try:
+        st = _state()
+        t = _topic(st)
+        if t and t.get("reading"):
+            t["reading"]["pos"] = int(pos)
+            st["topics"][t["name"]] = t
+            _save(st)
+    except Exception:
+        pass
+
+
+# ───────────────────────── «chisme» version of the WHOLE document ─────────────────────────
+FULL_CHUNK = 4500
+
+
+def _full_chapters(t: dict, chs: list, a: int, b: int, en: bool) -> list:
+    """Rewrite fragments a..b-1 of the document ENTIRELY in gossip tone (nothing summarised, nothing left out)."""
+    frag = "\n\n".join(f"=== FRAGMENTO {k + 1} ===\n{chs[k].get('src', '')}" for k in range(a, b))
+    task = (f"Abajo tienes {b - a} fragmento(s) de un documento de estudio. Reescribe CADA fragmento ENTERO {CHISME}\n"
+            "REGLAS: es la versión cotilleo del documento, NO un resumen: conserva TODA la información de cada fragmento — cada "
+            "concepto, definición, caso (hechos, decisión y por qué), artículo, sección, autor, fecha, cita y ejemplo —, en el mismo "
+            "orden, sin saltarte nada; longitud parecida al original (o mayor). Los nombres propios, casos, leyes y términos técnicos "
+            "se mantienen exactos. "
+            + ("Escríbelo en INGLÉS (British English) con tono de reality. " if en else "Escríbelo en ESPAÑOL (traduce lo que esté en inglés, dejando entre paréntesis el término original). ")
+            + 'Devuelve SOLO JSON: {"chapters":[{"n":1,"title":"título corto con gancho","story":"párrafos separados por \\n\\n",'
+            '"keys":["3-6 claves para el examen"]}]} con un capítulo por fragmento, n = número del fragmento.')
+    out = _generate(t, task, own_text=frag).get("chapters") or []
+    res = []
+    for k in range(a, b):
+        c = next((x for x in out if int(x.get("n") or 0) == k + 1), None) or (out[k - a] if k - a < len(out) else None)
+        res.append(c or {})
+    return res
+
+
+def make_full_story(t: dict, name: str = "", scope: str = "", lang: str = "es", narrate: bool = True) -> str:
+    en = str(lang or "").lower().startswith(("en", "ing"))
+    sfx = "_en" if en else "_es"
+    p = _pick_doc(t, name)
+    if p is None:
+        return "No encuentro el documento para contarlo en cotilleo."
+    for x in (t.get("stories") or []):                   # already made for this document: reuse it
+        if x.get("full") and x.get("src_file") == str(p) and x.get("scope", "") == scope and x.get("chapters"):
+            return _reuse_story(t, x, scope, "chisme", narrate, "en" if en else "es")
+    paras = _cut_scope(_readable_paras(p, "en" if en else "es"), scope)
+    chunks = _chunks("\n\n".join(paras), FULL_CHUNK)
+    chs = [{"src": c, "title" + sfx: f"Parte {k + 1}"} for k, c in enumerate(chunks)]
+    if not chs:
+        return f"No he podido sacar texto de {p.name}."
+    first = _full_chapters(t, chs, 0, min(2, len(chs)), en)
+    for c, w in zip(chs, first):
+        c["story" + sfx], c["keys" + sfx] = w.get("story", ""), w.get("keys") or []
+        if w.get("title"):
+            c["title" + sfx] = w["title"]
+    title = f"{p.stem} — versión cotilleo completa"
+    j = {"title" + sfx: title, "intro" + sfx: "", "chapters": chs, "_lang": "en" if en else "es"}
+    page = _write(t, "historia", title, _story_page(t, j, scope))
+    t["story"] = {"chapters": chs, "i": 0, "title": title, "file": str(page), "style": "chisme", "lang": "en" if en else "es",
+                  "scope": scope, "created": datetime.now().isoformat(timespec="minutes"), "intro_es": "", "intro_en": "",
+                  "total": len(chs), "full": True, "src_file": str(p)}
+    st = _state()
+    st["topics"][t["name"]] = t
+    _save(st)
+    import threading
+    threading.Thread(target=_finish_story, args=(dict(t), j, {"chapters": chs}, scope, page, "chisme", en),
+                     daemon=True, name="zar-story-rest").start()
+    head = (f"Versión cotilleo COMPLETA de {p.name}: {len(chs)} partes (todo el documento, sin resumir); se van escribiendo "
+            "mientras la lees. ")
+    if not narrate:
+        return head
+    r = _narrate(t, 0, "en" if en else "es")
+    st = _state()
+    st["topics"][t["name"]] = t
+    _save(st)
+    return head + r
 
 
 def story_progress(said: str) -> tuple[int, int, int]:
@@ -1896,6 +2132,15 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             return make_plan(t, int(a.get("days") or 0), float(a.get("hours_per_day") or 0))
         if act == "summary":
             return make_summary(t, a.get("focus", "") or a.get("scope", ""), a.get("length") or "completo")
+        if act in ("read_doc", "read_document", "leer"):
+            return read_doc(t, a.get("name") or a.get("file") or "", a.get("lang") or "es", a.get("scope") or "",
+                            resume=bool(a.get("resume")))
+        full_words = re.search(r"complet|entero|entera|todo el (?:documento|cuaderno)|sin (?:resumir|saltar)|documento|cuaderno|cotilleo|chisme",
+                               f"{a.get('scope', '')} {a.get('style', '')}", re.I)
+        if act in ("story", "historia") and (a.get("full") or full_words) and not a.get("chapter"):
+            return make_full_story(t, a.get("name") or "", re.sub(r"(?i)\b(completo|completa|entero|entera|todo el documento|todo el cuaderno|"
+                                                               r"sin resumir|en (?:modo )?(?:cotilleo|chisme))\b", "", a.get("scope") or "").strip(),
+                                   a.get("lang") or "es", a.get("read_aloud", True) is not False)
         if act in ("story", "historia"):
             narr = a.get("read_aloud", True) is not False
             mch = re.search(r"cap[ií]tulo\s+(\d{1,2})", f"{a.get('scope', '')} {a.get('focus', '')}", re.I)
@@ -2046,7 +2291,7 @@ STUDY_DECLARATION = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "voice_speed (speed: faster|slower|normal|1.2) | set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | story_resume | story_back | story_rewind | story_restart | set_hf_token | saved | open_saved | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
+            "action": {"type": "STRING", "description": "read_doc (read a document WORD FOR WORD: name, scope «desde X hasta Y», resume) | voice_speed (speed: faster|slower|normal|1.2) | set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | story_resume | story_back | story_rewind | story_restart | set_hf_token | saved | open_saved | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
             "url": {"type": "STRING", "description": "Link of the study chat (set_chat)"},
             "token": {"type": "STRING", "description": "set_hf_token: the user's Hugging Face token (hf_…), used when Gemini can't"},
             "score": {"type": "STRING", "description": "report: result, e.g. '6/10'"},
@@ -2066,6 +2311,9 @@ STUDY_DECLARATION = {
             "read_aloud": {"type": "BOOLEAN", "description": "story: false = only open it in Edge, don't narrate"},
             "regenerate": {"type": "BOOLEAN", "description": "story: true ONLY if the user explicitly asks for a NEW / different version (otherwise the saved one is reused)"},
             "speed": {"type": "STRING", "description": "voice_speed: faster | slower | normal | a number like 1.2"},
+            "name": {"type": "STRING", "description": "read_doc / story full: name of the document (empty = the one they gave last)"},
+            "full": {"type": "BOOLEAN", "description": "story: the WHOLE document retold in gossip tone, nothing summarised"},
+            "resume": {"type": "BOOLEAN", "description": "read_doc: carry on where the last reading stopped"},
             "chapter": {"type": "INTEGER", "description": "story_chapter / story: chapter number to tell (e.g. «léeme desde el capítulo 8» → 8)"},
             "amount": {"type": "STRING", "description": "story_rewind: little | chapter_start | previous_chapter | number of paragraphs"},
             "kind": {"type": "STRING", "description": "open_saved: exam | test | summary | plan | flashcards | story"},
