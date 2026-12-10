@@ -2127,6 +2127,9 @@ class JarvisLive:
                 # a chapter is being told: when it ends and the user says nothing, go on to the next one by itself
                 if str(args.get("action", "")).startswith(("story", "historia")):
                     self._story_active_t = time.monotonic()
+                else:
+                    self._story_active_t = 0.0                # they moved on to something else: no story orders now
+                    self._story_paused, self._story_on = False, False
                 if time.monotonic() < getattr(self, "_story_cmd_t", 0) + 10 and str(args.get("action", "")).startswith("story"):
                     result = "Ya está hecho (ZAR lo ha hecho directamente): no digas nada más, la narración llega ahora."
                 else:
@@ -2780,7 +2783,14 @@ class JarvisLive:
         x = "".join(c for c in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(c) != "Mn")
         x = x[-160:]
         cmd = None
+        if re.search(r"\b(?:examen|exam|test|quiz|resumen|summary|tarjetas|flashcards|plan|preguntas|preguntame|pregunta|"
+                     r"explica|explicame|que es|que significa|abre|abreme|guarda|traduce)\b", x):
+            return                                        # another request (exam of chapter 3, explain…): Gemini handles it
         m = re.search(r"\b(?:capitulo|chapter|capi)\s+(?:numero\s+)?(\d{1,2}|[a-z]+)\b", x)
+        if m and not (len(x.split()) <= 4 or re.search(
+                r"\b(?:lee|leeme|leer|cuentame|contar|narra|empieza|empiezame|ve al|vete al|vamos al|pasa al|pasate al|salta al|"
+                r"desde|vuelve|pon|ponme|read|tell|go|start)\b", x)):
+            m = None
         if m:
             n = int(m.group(1)) if m.group(1).isdigit() else self._NUM.get(m.group(1))
             if n:
@@ -2816,11 +2826,12 @@ class JarvisLive:
         if self._resume_task and not self._resume_task.done():
             self._resume_task.cancel()
         self._held, self._holding = [], False
-        self._drop_old = True                             # whatever it was saying: stop
+        if self._is_speaking or self._turn_rx > 0:
+            self._drop_old = True                         # what it was saying right now: stop (until that answer ends)
         self._flush_playback()
         if cmd[0] == "pause":
-            self._story_paused = True
-            self._story_listen_until = time.monotonic() + 600      # keep the local detector listening for «sigue»
+            self._story_paused = True                     # only stops ZAR from going on with the next chapter by itself
+            self._story_listen_until = time.monotonic() + 120      # keep the local detector listening for «sigue»
             return
         self._story_paused = False
         asyncio.ensure_future(self._story_do(cmd[0], cmd[1]))
@@ -2950,7 +2961,7 @@ class JarvisLive:
                             for i in range(0, len(data), step):
                                 self._held.append(data[i:i + step])
                             data = b""
-                        elif self._drop_old or time.monotonic() < self._cut_until or getattr(self, "_story_paused", False):
+                        elif self._drop_old or time.monotonic() < self._cut_until:
                             data = b""            # the answer you interrupted: don't play the rest
                         for i in range(0, len(data), step):
                             self.audio_in_queue.put_nowait(data[i:i + step])
