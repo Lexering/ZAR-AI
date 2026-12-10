@@ -1514,7 +1514,7 @@ def _zar_rules() -> str:
         "use the one of their last sentence.\n\n"
         "STUDY (very important): when the user says what they are studying (subject/topic/course/exam date), call "
         "study action=set_topic. When they mention their notes, temario, PDF, slides or photos of notes, call study "
-        "action=add_material with the file name. If they ask you to tell/explain the material (or part of it, e.g. «desde el inicio hasta X») as a story, use study action=story with scope (stories are SAVED: asking again reopens the saved one, in another language it is translated, not rewritten; pass regenerate=true only if they ask for a NEW version); when the chapter text arrives, NARRATE it aloud as juicy gossip (a friend telling an incredible story, exact facts), then ask whether to continue (study action=story_next). «léeme / cuéntame / desde el capítulo N» → study action=story_chapter chapter=N (never start from chapter 1 then). If they mention the story you were telling them / the saved story, ALWAYS call study (action=story, or story_chapter with the chapter): it finds every saved story, even from another topic name; never say it isn't saved without calling it. While telling it obey: pause → just say «vale, en pausa» and wait; continue → study action=story_resume; repeat the last part → study action=story_back; go back a bit / to the start of the chapter / to the previous chapter → study action=story_rewind (amount little / chapter_start / previous_chapter); «empieza de cero / desde el principio» → study action=story_restart (same story from chapter 1); «hazme una historia NUEVA / otra / vuelve a generarla» → study action=story with regenerate=true; a question about the topic → answer it, then call study action=story_resume yourself. If they ask for a study plan for an exam that is very close, still use study action=plan (it makes an intensive plan). Everything study creates is SAVED: to reopen something already made («ábreme el último examen», «el resumen de ayer») use study action=open_saved (kind, which); to list them, study action=saved. If the user asks for something IN ENGLISH (an exam, test, summary, plan, flashcards…), pass lang=en to study (and lang=es for Spanish); to make English the default for a subject use set_topic with lang=en. For ANY exam, test, quiz, questions, study plan, summary or flashcards about "
+        "action=add_material with the file name. If they ask you to tell/explain the material (or part of it, e.g. «desde el inicio hasta X») as a story, use study action=story with scope (stories are SAVED: asking again reopens the saved one, in another language it is translated, not rewritten; pass regenerate=true only if they ask for a NEW version); when the chapter text arrives, NARRATE it aloud as juicy gossip (a friend telling an incredible story, exact facts), then ask whether to continue (study action=story_next). «léeme / cuéntame / desde el capítulo N» → study action=story_chapter chapter=N (never start from chapter 1 then). If they ask you to speak faster / slower / at normal speed, call study action=voice_speed with speed (faster|slower|normal or a number like 1.2). When a chapter text arrives, READ IT WORD FOR WORD exactly as written (it is the document): do not explain, summarise, rephrase or add anything. If they mention the story you were telling them / the saved story, ALWAYS call study (action=story, or story_chapter with the chapter): it finds every saved story, even from another topic name; never say it isn't saved without calling it. While telling it obey: pause → just say «vale, en pausa» and wait; continue → study action=story_resume; repeat the last part → study action=story_back; go back a bit / to the start of the chapter / to the previous chapter → study action=story_rewind (amount little / chapter_start / previous_chapter); «empieza de cero / desde el principio» → study action=story_restart (same story from chapter 1); «hazme una historia NUEVA / otra / vuelve a generarla» → study action=story with regenerate=true; a question about the topic → answer it, then call study action=story_resume yourself. If they ask for a study plan for an exam that is very close, still use study action=plan (it makes an intensive plan). Everything study creates is SAVED: to reopen something already made («ábreme el último examen», «el resumen de ayer») use study action=open_saved (kind, which); to list them, study action=saved. If the user asks for something IN ENGLISH (an exam, test, summary, plan, flashcards…), pass lang=en to study (and lang=es for Spanish); to make English the default for a subject use set_topic with lang=en. For ANY exam, test, quiz, questions, study plan, summary or flashcards about "
         "what they study ALWAYS use study (exam / quiz / plan / summary / flashcards) — NEVER invent questions yourself: yours "
         "end up too basic or off-topic. If they want you to ask questions out loud, call study action=oral_quiz and ask the "
         "returned questions ONE AT A TIME, wait, correct each answer against the key (accept other wording), explain briefly, "
@@ -2873,7 +2873,7 @@ class JarvisLive:
             return
         self._story_on, self._story_since = True, time.monotonic()
         self.speak("[SISTEMA — no leas esto en voz alta] El usuario no ha contestado: sigue directamente con el siguiente capítulo "
-                   "(empieza con algo tipo «bueno, ¿sigo? ¡pues agárrate!»).\n\n" + str(result))
+                   "(sin comentarios: lee el título y el texto tal cual).\n\n" + str(result))
 
     async def _resume_if_silent(self, t0: float, said: str, full: str):
         await asyncio.sleep(RESUME_AFTER_S)
@@ -2916,6 +2916,8 @@ class JarvisLive:
 
     def _flush_playback(self):
         """Corta en seco lo que ZAR estaba diciendo."""
+        if getattr(self, "_stretch", None) is not None:
+            self._stretch.reset()
         while not self.audio_in_queue.empty():
             try:
                 self.audio_in_queue.get_nowait()
@@ -3085,6 +3087,8 @@ class JarvisLive:
             latency="high",            # bigger device buffer: no stutter when the network jitters
         )
         stream.start()
+        from actions import voice_speed as _vs
+        self._stretch = _vs.TimeStretch(RECEIVE_SAMPLE_RATE)      # a bit faster, same pitch (see voice_speed.py)
         # Jitter buffer: at the start of each answer, wait for ~0.3 s of audio before playing
         prebuffer_bytes = int(RECEIVE_SAMPLE_RATE * 2 * CHANNELS * 0.40)
         need_buffer = False
@@ -3097,6 +3101,9 @@ class JarvisLive:
                     )
                 except asyncio.TimeoutError:
                     need_buffer = True            # audio stopped arriving: buffer again before resuming
+                    rest = self._stretch.flush() if (self._turn_done_event and self._turn_done_event.is_set()) else b""
+                    if rest:
+                        await asyncio.to_thread(stream.write, rest)
                     if self._hud is not None:
                         self._hud.set_level("out", 0.0)
                     if (
@@ -3119,6 +3126,12 @@ class JarvisLive:
                             if self._turn_done_event and self._turn_done_event.is_set():
                                 break
                 self.set_speaking(True)
+                n_in = len(chunk)
+                try:
+                    chunk = self._stretch.feed(chunk, _vs.get_speed())
+                except Exception as e:
+                    print(f"[ZAR] velocidad de voz: {e}")
+                    self._stretch.reset()
                 pcm = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
                 if pcm.size:
                     step_n = max(1, RECEIVE_SAMPLE_RATE // 20)          # level every 50 ms, for the echo model
@@ -3128,8 +3141,9 @@ class JarvisLive:
                         self._out_levels.append((t_now + k / RECEIVE_SAMPLE_RATE, float(np.sqrt(np.mean(seg * seg)))))
                     if self._hud is not None:
                         self._hud.set_level("out", float(np.sqrt(np.mean(pcm * pcm))) / 7000)
-                await asyncio.to_thread(stream.write, chunk)
-                self._turn_play += len(chunk)
+                if chunk:
+                    await asyncio.to_thread(stream.write, chunk)
+                self._turn_play += n_in               # counted in received audio (for «where did you stop»)
         except Exception as e:
             print(f"[JARVIS] Play error: {e}")
             raise

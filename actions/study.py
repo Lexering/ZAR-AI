@@ -1177,16 +1177,15 @@ def _narrate(t: dict, i: int, lang: str = "", intro: bool = False, from_para: in
     where = "" if from_para == 0 else f" desde el párrafo {from_para + 1} de {len(paras)} (sin contar lo anterior)"
     return ((lead + " " if lead else "")
             + f"NARRA AHORA EN VOZ ALTA el capítulo {i + 1} de {len(chs)} ({c.get('title_en' if en else 'title_es', '')}){where} "
-            f"{'en inglés' if en else 'en español'}, {how}. Sin decir que estás leyendo, sin saltarte datos (fechas, artículos, "
-            "casos, nombres exactos) y sin inventar nada. "
-            "ÓRDENES MIENTRAS CUENTAS: «pausa/espera/para» → di solo «vale, en pausa» y espera callado; «sigue/continúa» → "
-            "study action=story_resume; «repite lo último / ¿qué has dicho?» → study action=story_back; una PREGUNTA sobre el tema "
-            "→ respóndela clara y brevemente con el material y después llama tú mismo a study action=story_resume para seguir; "
-            "«vuelve un poco atrás» → study action=story_rewind amount=little; «vuelve al principio del capítulo» → "
-            "story_rewind amount=chapter_start; «el capítulo anterior» → story_rewind amount=previous_chapter; "
-            "«siguiente capítulo» → story_next; «capítulo N» → story_chapter. "
-            "Al terminar el capítulo di en UNA frase las claves y «¿seguimos?»; si dice que sí → study action=story_next. "
-            "Si no contesta, ZAR sigue solo con el siguiente capítulo (no hace falta que hagas nada).\n\n"
+            f"{'en inglés' if en else 'en español'}: LÉELO PALABRA POR PALABRA, EXACTAMENTE como está escrito abajo, como quien lee "
+            "un documento en voz alta con buena entonación y ritmo ágil. NO lo expliques, NO lo resumas, NO cambies palabras, NO añadas "
+            "comentarios, introducciones ni preguntas entre medias, NO te saltes nada. Di primero el título del capítulo. "
+            "ÓRDENES MIENTRAS LEES: «pausa/espera/para» → di solo «vale, en pausa» y espera callado; «sigue/continúa» → "
+            "study action=story_resume; «repite lo último» → study action=story_back; una PREGUNTA sobre el tema → respóndela breve "
+            "y luego study action=story_resume; «vuelve un poco atrás» → story_rewind amount=little; «al principio del capítulo» → "
+            "story_rewind amount=chapter_start; «el capítulo anterior» → story_rewind amount=previous_chapter; «siguiente capítulo» → "
+            "story_next; «capítulo N» → story_chapter. Al terminar, lee también las CLAVES tal cual y di solo «¿seguimos?». "
+            "Si no contesta, ZAR sigue solo con el siguiente capítulo.\n\n"
             + (f"[INTRO] {pre}\n\n" if pre else "")
             + f"[CAPÍTULO {i + 1}{', desde el párrafo ' + str(from_para + 1) if from_para else ''}] {text}\n\n[CLAVES] " + " · ".join(keys))
 
@@ -1604,6 +1603,9 @@ _WHAT = {"plan": "el plan de estudio", "summary": "el resumen", "quiz": "el test
 def study_tool(parameters: dict, player=None, speak=None) -> str:
     a = parameters or {}
     act = (a.get("action") or "").lower()
+    if act in ("voice_speed", "speed", "velocidad"):
+        from actions import voice_speed
+        return voice_speed.set_speed(a.get("speed") or a.get("amount") or a.get("value") or "")
     try:
         newly = import_downloads()
     except Exception:
@@ -1840,10 +1842,10 @@ def study_tool(parameters: dict, player=None, speak=None) -> str:
             p = _heard_para(sto)
             tail = (LAST_HEARD or "").strip()[-300:]
             if act == "story_resume":
-                r = _narrate(t, i, lg, from_para=p, lead=("SIGUE donde el usuario lo dejó de oír" + (f" (lo último que oyó: «…{tail}»)" if tail else "")
-                                                          + "; arranca con una muletilla corta («bueno, pues como te decía…») y no repitas lo ya contado."))
+                r = _narrate(t, i, lg, from_para=p, lead=("SIGUE LEYENDO donde el usuario lo dejó de oír" + (f" (lo último que oyó: «…{tail}»)" if tail else "")
+                                                          + ", sin muletillas ni comentarios y sin repetir lo ya leído."))
             elif act == "story_back":
-                r = _narrate(t, i, lg, from_para=max(0, p - 1), lead="REPITE el último trozo que oyó y sigue desde ahí (sin decir que repites; «a ver, te lo vuelvo a contar…»).")
+                r = _narrate(t, i, lg, from_para=max(0, p - 1), lead="VUELVE A LEER el último trozo que oyó y sigue desde ahí, sin comentarios.")
             else:
                 amt = str(a.get("amount") or "little").lower()
                 if "prev" in amt or "anterior" in amt:
@@ -1943,7 +1945,7 @@ STUDY_DECLARATION = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | story_resume | story_back | story_rewind | story_restart | set_hf_token | saved | open_saved | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
+            "action": {"type": "STRING", "description": "voice_speed (speed: faster|slower|normal|1.2) | set_topic | add_material | remove_material | plan | summary | story | story_next | story_repeat | story_chapter | story_resume | story_back | story_rewind | story_restart | set_hf_token | saved | open_saved | quiz | exam | flashcards | oral_quiz | report | notebooks | set_chat | open_chat | list | status"},
             "url": {"type": "STRING", "description": "Link of the study chat (set_chat)"},
             "token": {"type": "STRING", "description": "set_hf_token: the user's Hugging Face token (hf_…), used when Gemini can't"},
             "score": {"type": "STRING", "description": "report: result, e.g. '6/10'"},
@@ -1962,6 +1964,7 @@ STUDY_DECLARATION = {
             "style": {"type": "STRING", "description": "story: extra style wishes"},
             "read_aloud": {"type": "BOOLEAN", "description": "story: false = only open it in Edge, don't narrate"},
             "regenerate": {"type": "BOOLEAN", "description": "story: true ONLY if the user explicitly asks for a NEW / different version (otherwise the saved one is reused)"},
+            "speed": {"type": "STRING", "description": "voice_speed: faster | slower | normal | a number like 1.2"},
             "chapter": {"type": "INTEGER", "description": "story_chapter / story: chapter number to tell (e.g. «léeme desde el capítulo 8» → 8)"},
             "amount": {"type": "STRING", "description": "story_rewind: little | chapter_start | previous_chapter | number of paragraphs"},
             "kind": {"type": "STRING", "description": "open_saved: exam | test | summary | plan | flashcards | story"},
