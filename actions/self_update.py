@@ -113,9 +113,18 @@ def update(force: bool = False) -> str:
         n = _copy_tree(root, BASE_DIR)
         new_req = (BASE_DIR / "requirements.txt").read_bytes() if (BASE_DIR / "requirements.txt").exists() else b""
         if new_req != old_req:
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(BASE_DIR / "requirements.txt")],
-                           capture_output=True, timeout=1800, creationflags=flags)
+            # only the NEW packages, in a separate background process: ZAR never freezes waiting for pip
+            olds = {x.strip().lower() for x in old_req.decode("utf-8", "ignore").splitlines()}
+            news = [x.strip() for x in new_req.decode("utf-8", "ignore").splitlines()
+                    if x.strip() and not x.strip().startswith("#") and x.strip().lower() not in olds]
+            if news:
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+                try:
+                    subprocess.Popen([sys.executable, "-m", "pip", "install", "-q", *news],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+                    print(f"[ZAR] Actualización: instalando en segundo plano {', '.join(news)}")
+                except Exception as e:
+                    print(f"[ZAR] Actualización: no pude instalar {news}: {e}")
         shutil.rmtree(tmp, ignore_errors=True)
         _state["last"] = f"actualizado a la versión {theirs} ({n} archivos)"
         print(f"[ZAR] Actualización: versión {mine} -> {theirs}, {n} archivos")
