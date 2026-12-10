@@ -73,8 +73,12 @@ class TimeStretch:
         self.prev = None                      # where the previous piece was actually read
         self.ola = np.zeros(self.n, dtype=np.float32)
         self.speed = 1.0
+        self.odd = b""
 
     def feed(self, pcm: bytes, speed: float) -> bytes:
+        pcm = self.odd + pcm                     # a chunk with an odd number of bytes would shift every sample after it
+        self.odd = pcm[len(pcm) // 2 * 2:]
+        pcm = pcm[: len(pcm) // 2 * 2]
         x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
         if abs(speed - 1.0) < 0.01 and self.prev is None and not self.buf.size:
             return pcm                        # normal speed and nothing pending: untouched

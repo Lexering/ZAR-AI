@@ -95,7 +95,7 @@ def _sapi(text: str, lang: str) -> bytes:
         v.Speak(text)
         st.Close()
         with wave.open(path, "rb") as w:
-            data = w.readframes(w.getnframes())
+            data = _to_pcm24(w.readframes(w.getnframes()), w.getframerate(), w.getnchannels(), w.getsampwidth())
         try:
             os.remove(path)
         except OSError:
@@ -103,6 +103,39 @@ def _sapi(text: str, lang: str) -> bytes:
         return data
     finally:
         pythoncom.CoUninitialize()
+
+
+def _to_pcm24(raw: bytes, rate: int, channels: int, width: int) -> bytes:
+    """Any WAV the system voice gives → 24 kHz mono 16-bit (what ZAR's speaker plays). A wrong format here sounds
+    like garbled noise, so it is always converted, never assumed."""
+    import numpy as np
+    if width == 1:
+        x = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) * 256.0
+    elif width == 2:
+        x = np.frombuffer(raw[:len(raw) // 2 * 2], dtype=np.int16).astype(np.float32)
+    elif width == 4:
+        x = np.frombuffer(raw[:len(raw) // 4 * 4], dtype=np.int32).astype(np.float32) / 65536.0
+    else:
+        raise RuntimeError(f"formato de audio raro ({width} bytes)")
+    if channels > 1:
+        x = x[: len(x) // channels * channels].reshape(-1, channels).mean(axis=1)
+    if rate != RATE and len(x):
+        n = int(len(x) * RATE / rate)
+        x = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x)
+    return np.clip(x, -32768, 32767).astype(np.int16).tobytes()
+
+
+def _looks_like_speech(pcm: bytes, text: str) -> bool:
+    """Guard: a reading must last roughly as long as the text needs and not be pure noise or silence."""
+    import numpy as np
+    x = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
+    secs = len(x) / RATE
+    words = max(1, len(text.split()))
+    if secs < words * 0.12 or secs > words * 1.5 + 3:
+        return False
+    rms = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
+    zcr = float(np.mean(np.abs(np.diff(np.sign(x))) > 0)) if len(x) > 1 else 1.0   # noise flips sign constantly
+    return 150.0 < rms < 14000.0 and zcr < 0.3
 
 
 async def synth(text: str, lang: str) -> bytes:
@@ -113,13 +146,19 @@ async def synth(text: str, lang: str) -> bytes:
     errs = []
     if time.monotonic() > _dead["edge"]:
         try:
-            return await asyncio.wait_for(_edge(text, lang), timeout=25)
+            pcm = await asyncio.wait_for(_edge(text, lang), timeout=25)
+            if not _looks_like_speech(pcm, text):
+                raise RuntimeError("el audio no parece voz")
+            return pcm
         except Exception as e:
             errs.append(str(e)[:120])
             _dead["edge"] = time.monotonic() + 120       # don't retry it for every sentence
     if time.monotonic() > _dead["sapi"]:
         try:
-            return await asyncio.to_thread(_sapi, text, lang)
+            pcm = await asyncio.to_thread(_sapi, text, lang)
+            if not _looks_like_speech(pcm, text):
+                raise RuntimeError("el audio de Windows no parece voz")
+            return pcm
         except Exception as e:
             errs.append(f"sapi: {str(e)[:120]}")
             _dead["sapi"] = time.monotonic() + 600
